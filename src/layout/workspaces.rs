@@ -268,6 +268,34 @@ impl<W: Copy + PartialEq> Workspaces<W> {
         self.stack.get(index)?.strip.focused()
     }
 
+    /// Inactive workspaces that remembered `window` as their floating focus and
+    /// will survive removing `window` (so their indices won't shift on `tidy`).
+    pub fn left_focus_workspaces(&self, window: W) -> Vec<usize> {
+        self.stack
+            .iter()
+            .enumerate()
+            .filter(|(index, workspace)| {
+                if *index == self.active || workspace.left_focus != Some(window) {
+                    return false;
+                }
+                if workspace.name.is_some() {
+                    return true;
+                }
+                let others = workspace.strip.placements().any(|p| p.window != window)
+                    || workspace.floating.iter().any(|&w| w != window);
+                others
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Updates the floating focus remembered for an inactive workspace.
+    pub fn set_left_focus(&mut self, index: usize, window: Option<W>) {
+        if let Some(workspace) = self.stack.get_mut(index) {
+            workspace.left_focus = window;
+        }
+    }
+
     /// Moves each window to its spot, adding the ones not in the layout yet,
     /// without changing which workspace is on screen. Focus only moves off a
     /// window that leaves the workspace on screen.
