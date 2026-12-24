@@ -680,6 +680,7 @@ impl<P: Platform> Manager<P> {
             return false;
         };
         let was_mode = self.layout.mode(focused);
+        let was_topmost = was_mode == Some(Mode::OnTop) || self.platform.topmost(focused);
         let width = self.layout.width(focused).or_else(|| {
             let opening = self.opening_mode(focused);
             self.config
@@ -701,6 +702,7 @@ impl<P: Platform> Manager<P> {
                     scratchpad_rect(self.layout.viewport(), self.platform.bounds(window), true);
                 self.platform.place(window, rect);
             }
+            self.refocus_topmost(was_topmost);
         } else {
             // Returning to tiled on the current workspace.
             self.remember(window);
@@ -709,6 +711,7 @@ impl<P: Platform> Manager<P> {
     }
 
     fn scratchpad_toggle(&mut self) -> bool {
+        let before = self.layout.focused();
         let Some((window, shown)) = self.layout.scratchpad_toggle() else {
             return false;
         };
@@ -718,6 +721,8 @@ impl<P: Platform> Manager<P> {
             if rect != current {
                 self.platform.place(window, rect);
             }
+        } else if before == Some(window) {
+            self.refocus_topmost(false);
         }
         true
     }
@@ -887,7 +892,7 @@ impl<P: Platform> Manager<P> {
             }
             Event::Destroyed(window) => {
                 self.untiled.retain(|(known, _)| *known != window);
-                self.layout.remove(window)
+                self.remove_from_layout(window)
             }
             // Windows reports each window it passes through on the way to the
             // one that ends up focused; only that last one matters.
@@ -1044,6 +1049,9 @@ impl<P: Platform> Manager<P> {
             self.platform.stage_covering() || (floating && self.platform.stage_veils(target));
         if !self.deferred {
             self.platform.focus(target);
+            if !floating && self.layout.mode(target) == Some(Mode::Tiled) {
+                self.stack_floats_above_tiles();
+            }
         }
     }
 
@@ -1605,11 +1613,77 @@ impl<P: Platform> Manager<P> {
     }
 
     fn release(&mut self, window: Window) -> bool {
-        let removed = self.layout.remove(window);
+        let removed = self.remove_from_layout(window);
         if removed && self.platform.is_marked_cloaked(window) {
             let _ = self.platform.set_cloak(window, false);
         }
         removed
+    }
+
+    fn remove_from_layout(&mut self, window: Window) -> bool {
+        let was_focused = self.layout.focused() == Some(window);
+        let was_topmost =
+            self.layout.mode(window) == Some(Mode::OnTop) || self.platform.topmost(window);
+        let left_workspaces = self.layout.left_focus_workspaces(window);
+        let removed = self.layout.remove(window);
+        if !removed {
+            return false;
+        }
+        self.overview_order.retain(|&other| other != window);
+        if was_focused {
+            self.refocus_topmost(was_topmost);
+        }
+        for ws in left_workspaces {
+            self.update_left_focus(ws, was_topmost);
+        }
+        true
+    }
+
+    fn refocus_topmost(&mut self, was_topmost: bool) {
+        let visible: Vec<_> = self
+            .layout
+            .placements()
+            .filter(|placement| placement.visible)
+            .collect();
+        let z_order = if self.platform.overview_open() {
+            self.overview_order.clone()
+        } else {
+            self.platform.visible_windows()
+        };
+        let candidate = self.layout.focused();
+        if let Some(target) =
+            next_focus_in_z_order(&visible, candidate, &z_order, was_topmost, |w| {
+                self.layout.mode(w) == Some(Mode::OnTop) || self.platform.topmost(w)
+            })
+            && Some(target) != candidate
+        {
+            self.layout.focus(target);
+        }
+    }
+
+    fn update_left_focus(&mut self, workspace: usize, was_topmost: bool) {
+        let candidate = self.layout.column_focus(workspace);
+        let visible: Vec<_> = self
+            .layout
+            .placements()
+            .filter(|placement| {
+                if placement.rect.is_some() {
+                    Some(placement.window) == candidate
+                } else {
+                    placement.workspace == workspace
+                        || matches!(
+                            self.layout.mode(placement.window),
+                            Some(Mode::Sticky | Mode::OnTop)
+                        )
+                }
+            })
+            .collect();
+        let z_order = self.platform.visible_windows();
+        let next = next_focus_in_z_order(&visible, candidate, &z_order, was_topmost, |w| {
+            self.layout.mode(w) == Some(Mode::OnTop) || self.platform.topmost(w)
+        });
+        let floating = next.filter(|&w| self.layout.mode(w) != Some(Mode::Tiled));
+        self.layout.set_left_focus(workspace, floating);
     }
 
     fn publish_state(&mut self) {
@@ -1816,6 +1890,52 @@ impl<P: Platform> Drop for Manager<P> {
     }
 }
 
+/// Picks which visible window should take focus when the focused window leaves,
+/// without raising a tiled window above a floating window that sits over it in
+/// `z_order` (top first).
+fn next_focus_in_z_order<W: Copy + Eq>(
+    visible: &[Placement<W>],
+    candidate: Option<W>,
+    z_order: &[W],
+    was_topmost: bool,
+    mut is_topmost: impl FnMut(W) -> bool,
+) -> Option<W> {
+    let mut normal = Vec::new();
+    let mut topmost = Vec::new();
+    for &window in z_order {
+        let Some(item) = visible.iter().find(|p| p.window == window) else {
+            continue;
+        };
+        if is_topmost(window) {
+            topmost.push(*item);
+        } else {
+            normal.push(*item);
+        }
+    }
+    let band = if was_topmost {
+        if !topmost.is_empty() {
+            &topmost
+        } else {
+            &normal
+        }
+    } else if !normal.is_empty() {
+        &normal
+    } else {
+        &topmost
+    };
+
+    if let Some(candidate) = candidate {
+        if let Some(pos) = band.iter().position(|p| p.window == candidate) {
+            if !band[..pos].iter().any(|p| p.rect.is_none()) {
+                return Some(candidate);
+            }
+        } else if !band.iter().any(|p| p.rect.is_none()) {
+            return Some(candidate);
+        }
+    }
+    band.first().map(|p| p.window).or(candidate)
+}
+
 /// HWND_TOP can leave a background float below the foreground tile. Move the
 /// tiles behind the lowest visible float instead, keeping the keyboard where
 /// it is. Walk bottom to top so successive inserts preserve tile order.
@@ -1965,6 +2085,7 @@ mod tests {
 
     struct FakePlatform {
         windows: BTreeMap<usize, FakeWindow>,
+        z_order: Vec<Window>,
         foreground: Option<Window>,
         desktop: Window,
         now: Duration,
@@ -1983,6 +2104,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 windows: BTreeMap::new(),
+                z_order: Vec::new(),
                 foreground: None,
                 desktop: win(9999),
                 now: Duration::ZERO,
@@ -1999,8 +2121,28 @@ mod tests {
         }
 
         fn add(&mut self, id: usize, exe: &str, x: i32) -> Window {
+            let window = win(id);
             self.windows.insert(id, FakeWindow::new(exe, x));
-            win(id)
+            self.z_order.retain(|&w| w != window);
+            self.z_order.push(window);
+            window
+        }
+
+        fn raise_in_band(&mut self, window: Window) {
+            if !self.windows.contains_key(&Self::key(window)) {
+                return;
+            }
+            let topmost = self.topmost(window);
+            self.z_order.retain(|&w| w != window);
+            let pos = if topmost {
+                0
+            } else {
+                self.z_order
+                    .iter()
+                    .position(|&w| !self.topmost(w))
+                    .unwrap_or(self.z_order.len())
+            };
+            self.z_order.insert(pos, window);
         }
 
         fn key(window: Window) -> usize {
@@ -2010,10 +2152,14 @@ mod tests {
 
     impl Platform for FakePlatform {
         fn visible_windows(&self) -> Vec<Window> {
-            self.windows
+            self.z_order
                 .iter()
-                .filter(|(_, w)| w.visible && !w.closed)
-                .map(|(id, _)| win(*id))
+                .copied()
+                .filter(|&window| {
+                    self.windows
+                        .get(&Self::key(window))
+                        .is_some_and(|w| w.visible && !w.closed)
+                })
                 .collect()
         }
 
@@ -2141,12 +2287,21 @@ mod tests {
                 .is_some_and(|w| w.topmost)
         }
 
-        fn place_behind(&mut self, _window: Window, _other: Window) {}
+        fn place_behind(&mut self, window: Window, other: Window) {
+            if !self.z_order.contains(&other) {
+                return;
+            }
+            self.z_order.retain(|&w| w != window);
+            if let Some(pos) = self.z_order.iter().position(|&w| w == other) {
+                self.z_order.insert(pos + 1, window);
+            }
+        }
 
         fn set_topmost(&mut self, window: Window, topmost: bool) {
             if let Some(w) = self.windows.get_mut(&Self::key(window)) {
                 w.topmost = topmost;
             }
+            self.raise_in_band(window);
         }
 
         fn close(&mut self, window: Window) {
@@ -2157,6 +2312,7 @@ mod tests {
 
         fn focus(&mut self, window: Window) {
             self.foreground = Some(window);
+            self.raise_in_band(window);
         }
 
         fn snapshot(&self, window: Window) -> Option<Snapshot> {
@@ -2619,5 +2775,243 @@ mod tests {
         );
         assert!(m.swipe_base.is_none());
         assert_eq!(m.layout.focused(), Some(b));
+    }
+
+    #[test]
+    fn closing_a_floating_window_keeps_remaining_floats_above_tiled_windows() {
+        let mut p = FakePlatform::new();
+        let tiled = p.add(1, "tile.exe", 0);
+        let float1 = p.add(2, "float1.exe", 100);
+        let float2 = p.add(3, "float2.exe", 200);
+        p.foreground = Some(tiled);
+        let mut m = make_manager(
+            p,
+            "[animations]\nenabled=false\n[behavior]\nlog_events=false\nfloating_above_tiled=false",
+        );
+
+        // Float both windows above the tiled window: z-order [float2, float1, tiled].
+        m.layout.focus(float1);
+        let _ = m.perform(Action::Toggle(Mode::Floating), None);
+        m.layout.focus(float2);
+        let _ = m.perform(Action::Toggle(Mode::Floating), None);
+        assert_eq!(m.platform.visible_windows(), [float2, float1, tiled]);
+        assert_eq!(m.layout.focused(), Some(float2));
+
+        // Close float2 (HIDE arrives before any FOREGROUND for float1, as in Win32).
+        m.platform.windows.get_mut(&3).unwrap().visible = false;
+        m.handle(Event::Hidden(float2));
+
+        assert_eq!(m.layout.focused(), Some(float1));
+        assert_eq!(m.platform.foreground, Some(float1));
+        assert_eq!(
+            m.platform.visible_windows(),
+            [float1, tiled],
+            "float1 must stay above tiled instead of being buried behind it"
+        );
+
+        // Closing float1 leaves only the tiled window, which now takes focus.
+        m.platform.windows.get_mut(&2).unwrap().closed = true;
+        m.handle(Event::Destroyed(float1));
+        assert_eq!(m.layout.focused(), Some(tiled));
+        assert_eq!(m.platform.foreground, Some(tiled));
+    }
+
+    #[test]
+    fn closing_a_window_preserves_stacking_whether_float_or_tile_is_on_top() {
+        // Case 1: [float2, tiled, float1] -> closing float2 keeps tiled on top of float1.
+        let mut p = FakePlatform::new();
+        let tiled = p.add(1, "tile.exe", 0);
+        let float1 = p.add(2, "float1.exe", 100);
+        let float2 = p.add(3, "float2.exe", 200);
+        p.foreground = Some(tiled);
+        let mut m = make_manager(
+            p,
+            "[animations]\nenabled=false\n[behavior]\nlog_events=false\nfloating_above_tiled=false",
+        );
+        m.layout.focus(float1);
+        let _ = m.perform(Action::Toggle(Mode::Floating), None);
+        m.layout.focus(float2);
+        let _ = m.perform(Action::Toggle(Mode::Floating), None);
+        // Raise tiled above float1, then raise float2 on top: [float2, tiled, float1].
+        m.platform.focus(tiled);
+        m.handle(Event::Focused(tiled));
+        m.platform.focus(float2);
+        m.handle(Event::Focused(float2));
+        assert_eq!(m.platform.visible_windows(), [float2, tiled, float1]);
+
+        m.platform.windows.get_mut(&3).unwrap().closed = true;
+        m.handle(Event::Destroyed(float2));
+        assert_eq!(m.layout.focused(), Some(tiled));
+        assert_eq!(m.platform.visible_windows(), [tiled, float1]);
+
+        // Case 2: [tile2, float1, tile1] -> closing tile2 keeps float1 on top of tile1.
+        let mut p = FakePlatform::new();
+        let tile1 = p.add(1, "tile1.exe", 0);
+        let tile2 = p.add(2, "tile2.exe", 500);
+        let float1 = p.add(3, "float1.exe", 100);
+        p.foreground = Some(tile1);
+        let mut m = make_manager(
+            p,
+            "[animations]\nenabled=false\n[behavior]\nlog_events=false\nfloating_above_tiled=false",
+        );
+        m.layout.focus(float1);
+        let _ = m.perform(Action::Toggle(Mode::Floating), None);
+        m.platform.focus(tile2);
+        m.handle(Event::Focused(tile2));
+        assert_eq!(m.platform.visible_windows(), [tile2, float1, tile1]);
+
+        m.platform.windows.get_mut(&2).unwrap().visible = false;
+        m.handle(Event::Hidden(tile2));
+        assert_eq!(m.layout.focused(), Some(float1));
+        assert_eq!(m.platform.visible_windows(), [float1, tile1]);
+    }
+
+    #[test]
+    fn closing_the_top_float_without_tiles_focuses_the_next_float_not_desktop() {
+        let mut p = FakePlatform::new();
+        let float1 = p.add(1, "float1.exe", 100);
+        let float2 = p.add(2, "float2.exe", 200);
+        let mut m = make_manager(
+            p,
+            "[animations]\nenabled=false\n[behavior]\nlog_events=false\n\
+             [[window_rules]]\nexe='float1.exe'\nmode='float'\n\
+             [[window_rules]]\nexe='float2.exe'\nmode='float'",
+        );
+        m.platform.focus(float1);
+        m.handle(Event::Focused(float1));
+        m.platform.focus(float2);
+        m.handle(Event::Focused(float2));
+        assert_eq!(m.platform.visible_windows(), [float2, float1]);
+
+        m.platform.windows.get_mut(&2).unwrap().closed = true;
+        m.handle(Event::Destroyed(float2));
+        assert_eq!(m.layout.focused(), Some(float1));
+        assert_eq!(m.platform.foreground, Some(float1));
+    }
+
+    #[test]
+    fn closing_normal_float_under_topmost_window_focuses_next_normal_float() {
+        let mut p = FakePlatform::new();
+        let tiled = p.add(1, "tile.exe", 0);
+        let top = p.add(2, "top.exe", 50);
+        let float1 = p.add(3, "float1.exe", 100);
+        let float2 = p.add(4, "float2.exe", 200);
+        p.foreground = Some(tiled);
+        let mut m = make_manager(
+            p,
+            "[animations]\nenabled=false\n[behavior]\nlog_events=false",
+        );
+        m.layout.focus(top);
+        let _ = m.perform(Action::Toggle(Mode::OnTop), None);
+        m.layout.focus(float1);
+        let _ = m.perform(Action::Toggle(Mode::Floating), None);
+        m.layout.focus(float2);
+        let _ = m.perform(Action::Toggle(Mode::Floating), None);
+        assert_eq!(m.platform.visible_windows(), [top, float2, float1, tiled]);
+
+        m.platform.windows.get_mut(&4).unwrap().visible = false;
+        m.handle(Event::Hidden(float2));
+        assert_eq!(m.layout.focused(), Some(float1));
+        assert_eq!(m.platform.visible_windows(), [top, float1, tiled]);
+    }
+
+    #[test]
+    fn closing_a_background_workspaces_top_float_preserves_order_on_return() {
+        let mut p = FakePlatform::new();
+        let tiled = p.add(1, "tile.exe", 0);
+        let float1 = p.add(2, "float1.exe", 100);
+        let float2 = p.add(3, "float2.exe", 200);
+        p.foreground = Some(tiled);
+        let mut m = make_manager(
+            p,
+            "[animations]\nenabled=false\n[behavior]\nlog_events=false",
+        );
+        m.layout.focus(float1);
+        let _ = m.perform(Action::Toggle(Mode::Floating), None);
+        m.layout.focus(float2);
+        let _ = m.perform(Action::Toggle(Mode::Floating), None);
+        assert_eq!(m.platform.visible_windows(), [float2, float1, tiled]);
+
+        // Leave workspace 0 with float2 focused, then close float2 while on workspace 1.
+        let _ = m.perform(Action::Workspace(1), None);
+        m.platform.windows.get_mut(&3).unwrap().closed = true;
+        m.handle(Event::Destroyed(float2));
+
+        // Returning to workspace 0 focuses float1 and keeps it above tiled.
+        let _ = m.perform(Action::Workspace(0), None);
+        assert_eq!(m.layout.focused(), Some(float1));
+        assert_eq!(m.platform.foreground, Some(float1));
+        assert_eq!(m.platform.visible_windows(), [float1, tiled]);
+    }
+
+    #[test]
+    fn stashing_or_hiding_scratchpad_keeps_remaining_floats_above_tiles() {
+        let mut p = FakePlatform::new();
+        let tiled = p.add(1, "tile.exe", 0);
+        let float1 = p.add(2, "float1.exe", 100);
+        let float2 = p.add(3, "float2.exe", 200);
+        p.foreground = Some(tiled);
+        let mut m = make_manager(
+            p,
+            "[animations]\nenabled=false\n[behavior]\nlog_events=false",
+        );
+        m.layout.focus(float1);
+        let _ = m.perform(Action::Toggle(Mode::Floating), None);
+        m.layout.focus(float2);
+        let _ = m.perform(Action::Toggle(Mode::Floating), None);
+        assert_eq!(m.platform.visible_windows(), [float2, float1, tiled]);
+
+        // Stashing float2 to scratchpad keeps float1 focused and above tiled.
+        let _ = m.perform(Action::ScratchpadMark, None);
+        assert_eq!(m.layout.focused(), Some(float1));
+        assert_eq!(m.platform.visible_windows(), [float1, float2, tiled]);
+
+        // Summoning then hiding scratchpad keeps float1 focused and above tiled.
+        let _ = m.perform(Action::ScratchpadToggle, None);
+        assert_eq!(m.layout.focused(), Some(float2));
+        let _ = m.perform(Action::ScratchpadToggle, None);
+        assert_eq!(m.layout.focused(), Some(float1));
+        let z = m.platform.visible_windows();
+        let f1_pos = z.iter().position(|&w| w == float1).unwrap();
+        let t_pos = z.iter().position(|&w| w == tiled).unwrap();
+        assert!(f1_pos < t_pos, "float1 must stay above tiled");
+    }
+
+    #[test]
+    fn next_focus_in_z_order_keeps_tiled_neighbor_when_no_float_is_above_it() {
+        let tiled = |window| Placement {
+            window,
+            workspace: 0,
+            rect: Some(VIEWPORT),
+            visible: true,
+        };
+        let floating = |window| Placement {
+            window,
+            workspace: 0,
+            rect: None,
+            visible: true,
+        };
+        let visible = [tiled(1), tiled(2), floating(3)];
+        // Both tiles sit above the float; keep strip candidate 2.
+        assert_eq!(
+            next_focus_in_z_order(&visible, Some(2), &[1, 2, 3], false, |_| false),
+            Some(2)
+        );
+        // Float sits between tile 1 and candidate tile 2; focus tile 1 instead of burying float 3.
+        assert_eq!(
+            next_focus_in_z_order(&visible, Some(2), &[1, 3, 2], false, |_| false),
+            Some(1)
+        );
+        // Topmost closing falls to remaining topmost window first.
+        assert_eq!(
+            next_focus_in_z_order(
+                &[tiled(1), floating(2), floating(3)],
+                Some(1),
+                &[3, 2, 1],
+                true,
+                |w| w == 3
+            ),
+            Some(3)
+        );
     }
 }
