@@ -159,6 +159,8 @@ pub shareable extern service Win {
         mut found: wm.win.Families, flags: u32,
     ) -> i32 = "EnumFontFamiliesExW"
 
+    fn disable_ime(thread: u32) -> i32 = "ImmDisableIME"
+
     // Our own functions, as Windows calls them.
     @c_symbol("wm_collect") fn collect() -> std.ffi.CFn<fn(u64, mut wm.win.Found) -> i32>
     @c_symbol("wm_forward") fn forward() -> std.ffi.CFn<fn(u64, u32, u64, i32, i32, u32, u32) -> ()>
@@ -444,6 +446,13 @@ pub fn reason(code: u32) -> str needs { wm.Win } {
 
 /// Why the last call on this thread failed. Ask straight after it.
 pub fn last_reason() -> str needs { wm.Win } { reason(wm.Win.last_error()) }
+
+/// Keeps Windows from loading most of what typing text takes when a window of ours gets the keyboard, as the
+/// overview does. Call it before making any.
+pub fn skip_text_input() needs { wm.Win } {
+    let every_thread: u32 = 0xffff_ffff
+    let _ = wm.Win.disable_ime(every_thread)
+}
 
 /// Registers a class of our own windows. Registering one again does nothing.
 pub fn register(name: str, class: Class) needs { wm.Win } fails { wm.Invalid } {

@@ -1,5 +1,10 @@
 /// Two programs: `wm.main` is the window manager and `wm.panel.main` is `wm-bar`. The modules match the
 /// Rust ones of the same names in `src/` and `crates/bar/src/`.
+///
+/// Build them small. Nearly all their time goes to calls into Windows, so nothing gets slower:
+///
+///     blood build wm.main --release --opt z --lto full -o wm.exe
+///     blood build wm.panel.main --release --opt z --lto full -o wm-bar.exe
 Package {
     name: "wm"
     toolchain: "0.0.23"
@@ -28,7 +33,8 @@ Package {
             "SHAppBarMessage", "SetTimer", "KillTimer", "PostQuitMessage", "MsgWaitForMultipleObjectsEx", "GetLocalTime",
             "GetSystemTimes", "GlobalMemoryStatusEx", "GetDC", "ReleaseDC", "CreateCompatibleBitmap", "BitBlt", "CreateFontW",
             "GetTextFaceW", "GetTextExtentPoint32W", "DrawTextW", "EnumFontFamiliesExW", "GetPixel", "GetFontData",
+            "ImmDisableIME",
         ]
-        windows: Link { libs: ["user32", "gdi32", "ole32", "shell32", "shlwapi", "dwmapi", "hid"] }
+        windows: Link { libs: ["user32", "gdi32", "imm32", "ole32", "shell32", "shlwapi", "dwmapi", "hid"] }
     }
 }

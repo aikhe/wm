@@ -18,6 +18,7 @@ pub fn prepare(path: str) -> Start needs { wm.Win, std.sys.Fs } fails { wm.Inval
     }
     let viewport = config.viewport(wm.platform.work_area()?)?
     if wm.Win.on_console(.Some(wm.Win.stop()), 1) == 0 { fail wm.Invalid { message: wm.win.last_reason() } }
+    wm.win.skip_text_input()
     // Makes the queue before the config watcher can post its first update.
     let _ = wm.Win.peek_message(mut wm.win.Message {}, 0, 0, 0, 0)
     Start { path: path.clone(), texts, config, viewport }
