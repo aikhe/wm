@@ -1,0 +1,403 @@
+/// The window manager's side of its link to `wm-bar`, `wm do`, `wm status` and `wm doctor`. It
+/// matches `crates/bar-protocol` word for word: build the bar from the same commit.
+///
+/// wm is the only writer. Every word in the shared memory is an aligned 64-bit one, which x64 reads
+/// and writes whole, with fences keeping them in order.
+namespace wm.bar
+
+pub const HOST_CLASS: str = "wm.bar.host.v1"
+pub const BAR_CLASS: str = "wm.bar.window.v1"
+
+pub const ATTACH: u32 = wm.win.WM_APP + 64
+pub const ACK: u32 = wm.win.WM_APP + 65
+pub const COMMAND: u32 = wm.win.WM_APP + 66
+
+priv const MAGIC: u64 = 0x574d_4241_5200_0002
+
+/// How many recent anomalies are kept, and how many kinds there are.
+pub const DIAG_CAPACITY: u64 = 32
+pub const DIAG_KINDS: u64 = 8
+
+// Where each word is in the shared memory.
+priv const AT_MAGIC: u64 = 0
+priv const AT_SEQUENCE: u64 = 1
+priv const AT_STATE: u64 = 2
+priv const STATE_WORDS: u64 = 7
+priv const AT_STARTED: u64 = 9
+priv const AT_TOTAL: u64 = 10
+priv const AT_COUNTS: u64 = 11
+priv const AT_SLOTS: u64 = 19
+priv const SLOT_WORDS: u64 = 4
+priv const WORDS: u64 = 147
+
+/// Kinds of runtime anomalies, for `wm doctor`. They never carry window titles or user data.
+@derive(Copy, Eq, Show)
+pub enum Diag {
+    PlaceFailed
+    CloakFailed
+    ReloadRejected
+    StaleEvent
+    AgentRefused
+    OffstageRecovered
+    UncloakTrap
+    HotkeyFailed
+}
+
+priv const KINDS: [(Diag, str); 8] = [
+    (Diag.PlaceFailed, "place_failed"),
+    (Diag.CloakFailed, "cloak_failed"),
+    (Diag.ReloadRejected, "reload_rejected"),
+    (Diag.StaleEvent, "stale_event"),
+    (Diag.AgentRefused, "agent_refused"),
+    (Diag.OffstageRecovered, "offstage_recovered"),
+    (Diag.UncloakTrap, "uncloak_trap"),
+    (Diag.HotkeyFailed, "hotkey_failed"),
+]
+
+pub fn Diag.number(d: Diag) -> u64 {
+    for i in 0..DIAG_KINDS { if KINDS[i].0 == d { return i } }
+    0
+}
+
+pub fn Diag.of(number: u64) -> Option<Diag> { if number < DIAG_KINDS { .Some(KINDS[number].0) } else { .None } }
+
+pub fn Diag.label(d: Diag) -> str { KINDS[d.number()].1.clone() }
+
+@derive(Copy, Eq, Show)
+pub struct Anomaly {
+    pub sequence: u64
+    pub kind: Diag
+    pub window: u64
+    pub code: u32
+    pub elapsed_ms: u64
+}
+
+pub struct Diagnostics {
+    pub started_unix_ms: u64
+    pub total: u64
+    pub counts: [u64; 8]
+    /// Oldest first.
+    pub recent: Vec<Anomaly>
+}
+
+/// What the bar shows. Small enough to publish after every change, even during animations.
+@derive(Copy, Eq, Show)
+pub struct Snapshot {
+    pub active: u32 = 0
+    pub workspaces: u32 = 1
+    /// The focused window's handle, or zero.
+    pub focused: u64 = 0
+    /// 0: empty, 1: tiled, 2: floating, 3: sticky, 4: on top, 5: scratchpad.
+    pub mode: u32 = 0
+    pub overview: bool = false
+    pub paused: bool = false
+    pub tiled: u32 = 0
+    pub floating: u32 = 0
+    pub scratchpad: u32 = 0
+    pub scratchpad_shown: bool = false
+}
+
+priv fn bit(on: bool, value: u64) -> u64 { if on { value } else { 0 } }
+
+priv fn Snapshot.words(s: Snapshot) -> [u64; 7] {
+    [
+        s.active.to_u64(),
+        s.workspaces.to_u64(),
+        s.focused,
+        s.mode.to_u64(),
+        bit(s.overview, 1) | bit(s.paused, 2) | bit(s.scratchpad_shown, 4),
+        s.tiled.to_u64() << 32 | s.floating.to_u64(),
+        s.scratchpad.to_u64(),
+    ]
+}
+
+priv fn decode(words: [u64; 7]) -> Option<Snapshot> {
+    let most: u64 = 0xffff_ffff
+    let flags = words[4]
+    if words[1] > most || words[6] > most || words[0] >= words[1] || words[3] > 5 || flags > 7 { return .None }
+    .Some(Snapshot {
+        active: words[0].to_u32(),
+        workspaces: words[1].to_u32(),
+        focused: words[2],
+        mode: words[3].to_u32(),
+        overview: flags & 1 != 0,
+        paused: flags & 2 != 0,
+        scratchpad_shown: flags & 4 != 0,
+        tiled: (words[5] >> 32).to_u32(),
+        floating: (words[5] & most).to_u32(),
+        scratchpad: words[6].to_u32(),
+    })
+}
+
+/// The memory shared with the bar and the command line.
+@derive(Copy)
+pub struct Shared {
+    priv mapping: u64
+    priv view: u64
+}
+
+/// The memory of the wm running as `process`, creating it when `write` is set. `None` when Windows
+/// refuses.
+pub fn Shared.open(process: u32, write: bool) -> Option<Shared> needs { wm.Win } {
+    let name = wm.win.wide("Local\\wm.bar.v2.$process")
+    let bytes = WORDS * 8
+    let in_page_file: u64 = 0xffff_ffff_ffff_ffff
+    let read_write: u32 = 4
+    let map_write: u32 = 2
+    let map_read: u32 = 4
+    let access = if write { map_write } else { map_read }
+    let mapping = if write {
+        wm.Win.create_mapping(in_page_file, .None, read_write, 0, bytes.to_u32(), name)
+    } else {
+        wm.Win.open_mapping(access, 0, name)
+    }
+    if mapping == 0 { return .None }
+    // New memory starts zeroed.
+    let .Some(view) = wm.Win.map_view(mapping, access, 0, 0, bytes) else {
+        let _ = wm.Win.close_handle(mapping)
+        return .None
+    }
+    .Some(Shared { mapping, view: view.raw() })
+}
+
+pub fn Shared.close(s: Shared) needs { wm.Win, std.Unsafe } {
+    let _ = wm.Win.unmap_view(.Some(std.ffi.Ptr.from_raw<u64>(s.view)))
+    let _ = wm.Win.close_handle(s.mapping)
+}
+
+fn Shared.load(s: Shared, at: u64) -> u64 needs { std.Unsafe } {
+    let word = std.ffi.Ptr.from_raw<u64>(s.view).read_at(at)
+    std.sync.fence(.SeqCst)
+    word
+}
+
+fn Shared.store(s: Shared, at: u64, word: u64) needs { std.Unsafe } {
+    std.sync.fence(.SeqCst)
+    std.ffi.MutPtr.from_raw<u64>(s.view).write_at(at, word)
+    std.sync.fence(.SeqCst)
+}
+
+/// Writes the snapshot and returns its revision. The sequence is odd while the words change.
+pub fn Shared.publish(s: Shared, state: Snapshot) -> u64 needs { std.Unsafe } {
+    let sequence = s.load(AT_SEQUENCE)
+    s.store(AT_SEQUENCE, sequence + 1)
+    let words = state.words()
+    for i in 0..STATE_WORDS { s.store(AT_STATE + i, words[i]) }
+    s.store(AT_SEQUENCE, sequence + 2)
+    s.store(AT_MAGIC, MAGIC)
+    sequence + 2
+}
+
+pub fn Shared.set_started(s: Shared, unix_ms: u64) needs { std.Unsafe } { s.store(AT_STARTED, unix_ms) }
+
+pub fn Shared.record(s: Shared, kind: Diag, window: u64, code: u32, elapsed_ms: u64) needs { std.Unsafe } {
+    let sequence = s.load(AT_TOTAL) + 1
+    s.store(AT_TOTAL, sequence)
+    let count = AT_COUNTS + kind.number()
+    s.store(count, s.load(count) + 1)
+    let slot = AT_SLOTS + (sequence - 1) % DIAG_CAPACITY * SLOT_WORDS
+    s.store(slot, sequence * 2 - 1)
+    s.store(slot + 1, kind.number() << 32 | code.to_u64())
+    s.store(slot + 2, window)
+    s.store(slot + 3, elapsed_ms)
+    s.store(slot, sequence * 2)
+}
+
+pub fn Shared.read_diagnostics(s: Shared) -> Option<Diagnostics> needs { std.Unsafe } {
+    if s.load(AT_MAGIC) != MAGIC { return .None }
+    let diagnostics = Diagnostics {
+        started_unix_ms: s.load(AT_STARTED),
+        total: s.load(AT_TOTAL),
+        counts: [0, 0, 0, 0, 0, 0, 0, 0],
+        recent: [],
+    }
+    for i in 0..DIAG_KINDS { diagnostics.counts[i] = s.load(AT_COUNTS + i) }
+    for i in 0..DIAG_CAPACITY {
+        if s.read_slot(AT_SLOTS + i * SLOT_WORDS) is .Some(anomaly) { diagnostics.recent.push(anomaly) }
+    }
+    diagnostics.recent.sort_by_key { anomaly => anomaly.sequence }
+    .Some(diagnostics)
+}
+
+priv fn Shared.read_slot(s: Shared, slot: u64) -> Option<Anomaly> needs { std.Unsafe } {
+    for _ in 0..4 {
+        let before = s.load(slot)
+        if before == 0 || before & 1 != 0 { return .None }
+        let what = s.load(slot + 1)
+        let window = s.load(slot + 2)
+        let elapsed_ms = s.load(slot + 3)
+        if before == s.load(slot) {
+            let .Some(kind) = Diag.of(what >> 32) else { return .None }
+            return .Some(Anomaly { sequence: before / 2, kind, window, code: (what & 0xffff_ffff).to_u32(), elapsed_ms })
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct Reading {
+    pub revision: u64
+    pub state: Snapshot
+}
+
+/// The last snapshot published, or `None` while one is being written, which the next notification
+/// makes up for.
+pub fn Shared.read(s: Shared) -> Option<Reading> needs { std.Unsafe } {
+    if s.load(AT_MAGIC) != MAGIC { return .None }
+    for _ in 0..8 {
+        let before = s.load(AT_SEQUENCE)
+        if before == 0 || before & 1 != 0 { continue }
+        let words: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+        for i in 0..STATE_WORDS { words[i] = s.load(AT_STATE + i) }
+        if before == s.load(AT_SEQUENCE) {
+            return match decode(words) {
+                .Some(state) => .Some(Reading { revision: before, state })
+                .None => .None
+            }
+        }
+    }
+    .None
+}
+
+/// Something asked of wm by the bar or `wm do`.
+@derive(Copy, Eq, Show)
+pub enum Command {
+    Workspace(u64)
+    Overview
+    /// An index into `wm.bindings.DEFAULTS`.
+    Agent(u64)
+}
+
+/// A hidden window on wm's thread, plus the shared memory. At most one notification is outstanding;
+/// the bar says which revision it has read.
+pub struct Host {
+    pub window: wm.window.Window
+    priv shared: Shared
+    priv subscriber: Option<wm.window.Window>
+    priv pending: bool
+    /// The message that tells the bar to read again.
+    pub message: u32
+    pub revision: u64
+    priv last: Option<Snapshot>
+    priv started: u64
+}
+
+pub fn Host.new() -> Host needs { wm.Win, std.Unsafe, std.sys.Clock } fails { wm.Invalid } {
+    if find_host().is_some() { fail wm.Invalid { message: "wm is already running in this session" } }
+    Host.create(HOST_CLASS)?
+}
+
+fn Host.create(class: str) -> Host needs { wm.Win, std.Unsafe, std.sys.Clock } fails { wm.Invalid } {
+    wm.win.register(class, wm.win.Class { procedure: wm.Win.inert().raw() })?
+    let .Some(shared) = Shared.open(wm.Win.process_id(), true) else {
+        fail wm.Invalid { message: "couldn't share memory with the bar" }
+    }
+    shared.set_started(unix_ms())
+    let window = wm.win.create(class, "wm", 0, wm.layout.Rect {}, 0)?
+    let message = wm.Win.register_message(wm.win.wide("wm.bar.changed.v1"))
+    Host {
+        window,
+        shared,
+        subscriber: .None,
+        pending: false,
+        message,
+        revision: 0,
+        last: .None,
+        started: std.sys.Clock.now(),
+    }
+}
+
+pub fn unix_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+pub fn Host.record(h: Host, kind: Diag, window: u64, code: u32) needs { std.Unsafe, std.sys.Clock } {
+    h.shared.record(kind, window, code, (std.sys.Clock.now() - h.started) / 1_000_000)
+}
+
+/// Tells any bar already waiting that wm is here.
+pub fn Host.announce(h: Host) needs { wm.Win } {
+    let _ = wm.Win.post_message(wm.win.HWND_BROADCAST, h.message, h.window.handle, 0)
+}
+
+pub fn Host.publish(mut h: Host, state: Snapshot) needs { wm.Win, std.Unsafe } {
+    if h.last == .Some(state) { return }
+    h.revision = h.shared.publish(state)
+    h.last = .Some(state)
+    h.notify()
+}
+
+priv fn Host.notify(mut h: Host) needs { wm.Win } {
+    if h.pending { return }
+    let .Some(bar) = h.subscriber else { return }
+    if bar.class() == BAR_CLASS && wm.Win.post_message(bar.handle, h.message, h.window.handle, 0) != 0 {
+        h.pending = true
+    } else {
+        h.subscriber = .None
+    }
+}
+
+/// Takes only messages from the queue. Ones sent straight to the window get the default treatment, so
+/// another process can't reach wm's actions in the middle of one.
+pub fn Host.handle(mut h: Host, message: wm.win.Message) -> Option<Command> needs { wm.Win } {
+    if message.message == ATTACH {
+        let bar = wm.window.Window { handle: message.wparam }
+        if bar.class() == BAR_CLASS {
+            h.subscriber = .Some(bar)
+            h.pending = false
+            h.notify()
+        }
+    } else if message.message == ACK {
+        if h.subscriber == .Some(wm.window.Window { handle: message.wparam }) {
+            h.pending = false
+            if message.lparam != h.revision.to_i64() { h.notify() }
+        }
+    } else if message.message == COMMAND {
+        if message.lparam == -1 { return .Some(.Agent(message.wparam)) }
+        // Workspaces may have shifted since an older revision.
+        if message.lparam != h.revision.to_i64() { return .None }
+        if message.wparam == 0 { return .Some(.Overview) }
+        if h.last is .Some(state) && message.wparam <= state.workspaces.to_u64() {
+            return .Some(.Workspace(message.wparam - 1))
+        }
+    }
+    .None
+}
+
+pub fn Host.close(h: Host) needs { wm.Win, std.Unsafe } {
+    if h.subscriber is .Some(bar) { let _ = wm.Win.post_message(bar.handle, h.message, 0, 0) }
+    let _ = wm.Win.destroy_window(h.window.handle)
+    h.shared.close()
+}
+
+/// The running wm's window.
+pub fn find_host() -> Option<wm.window.Window> needs { wm.Win } {
+    let handle = wm.Win.find_window(wm.win.wide(HOST_CLASS), 0)
+    if handle == 0 { .None } else { .Some(wm.window.Window { handle }) }
+}
+
+/// Asks the running wm for an action without waiting for it. Returns `false` if Windows refuses.
+pub fn post_agent(host: wm.window.Window, action: u64) -> bool needs { wm.Win } {
+    wm.Win.post_message(host.handle, COMMAND, action, -1) != 0
+}
+
+pub struct Peek {
+    pub reading: Reading
+    pub diagnostics: Diagnostics
+}
+
+/// The running wm's state, read without waking it. `None` when there isn't one or it hasn't published
+/// yet.
+pub fn peek() -> Option<Peek> needs { wm.Win, std.Unsafe } {
+    let .Some(host) = find_host() else { return .None }
+    let process: u32 = 0
+    let _ = wm.Win.owner_of(host.handle, mut process)
+    if process == 0 { return .None }
+    let .Some(shared) = Shared.open(process, false) else { return .None }
+    let state = shared.read()
+    let diagnostics = shared.read_diagnostics()
+    shared.close()
+    let .Some(reading) = state else { return .None }
+    match move diagnostics {
+        .Some(diagnostics) => .Some(Peek { reading, diagnostics })
+        .None => .None
+    }
+}

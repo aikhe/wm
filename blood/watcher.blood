@@ -1,0 +1,174 @@
+/// A sleeping watcher for config changes. It only reads and parses after a save or an explicit
+/// reload; the desktop's message loop never waits on the disk.
+namespace wm.watcher
+
+/// The thread message that says there's an update to `take`.
+pub const MESSAGE: u32 = wm.win.WM_APP + 1
+
+/// Lets an editor finish saving.
+priv const SETTLE_MS: u32 = 150
+
+/// What a save came to.
+pub enum Update {
+    Accepted(wm.config.Config)
+    Rejected(str)
+}
+
+pub linear struct Watcher {
+    priv updates: std.sync.Channel<Update>
+    priv thread: std.sys.Thread<()>
+    priv stop: u64
+    priv reload: u64
+}
+
+priv linear struct Job {
+    updates: std.sync.Sink<Update>
+    path: str
+    last: wm.config.Texts
+    /// The thread to tell.
+    thread: u32
+    stop: u64
+    changes: u64
+    reload: u64
+}
+
+/// Watches `path`, whose files held `initial` when the caller read them. The folder is watched before
+/// the first comparison, which catches a save since then.
+pub fn Watcher.new(path: str, initial: wm.config.Texts) -> Watcher needs { wm.Win, std.sys.Fs, std.sys.Threads } fails { wm.Invalid } {
+    let folder = wm.files.folder_of(path)
+    let names: u32 = 1
+    let sizes: u32 = 8
+    let writes: u32 = 16
+    let changes = wm.Win.watch_folder(wm.win.wide(folder), 0, names | sizes | writes)
+    if changes == 0xffff_ffff_ffff_ffff {
+        fail wm.Invalid { message: "couldn't watch $folder: ${wm.win.last_reason()}" }
+    }
+    let stop = wm.Win.create_event(.None, 1, 0, .None)
+    let reload = wm.Win.create_event(.None, 0, 0, .None)
+    let updates: std.sync.Channel<Update> = std.sync.Channel.unbounded()
+    let job = Job {
+        updates: updates.sink(),
+        path: path.clone(),
+        last: initial.clone(),
+        thread: wm.Win.thread_id(),
+        stop,
+        changes,
+        reload,
+    }
+    match std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("wm config") }, { move job => watch(move job) }) {
+        .Ok(thread) => Watcher { updates, thread, stop, reload }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Job { updates: sink, .. } = move arg
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move updates)
+            fail wm.Invalid { message: "couldn't start watching the config" }
+        }
+    }
+}
+
+/// Reads the config again even if it hasn't changed.
+pub fn Watcher.reload(w: Watcher) needs { wm.Win } { let _ = wm.Win.set_event(w.reload) }
+
+/// The latest update, dropping any older ones still waiting.
+pub fn Watcher.take(w: Watcher) -> Option<Update> {
+    let latest: Option<Update> = .None
+    loop {
+        match w.updates.try_recv() {
+            .Ok(update) => { latest = .Some(move update) }
+            .Err(_) => break
+        }
+    }
+    latest
+}
+
+/// Waits for the next update, for tests.
+fn Watcher.wait(w: Watcher, ms: u64) -> Option<Update> {
+    match w.updates.recv_timeout(ms * 1_000_000) {
+        .Ok(update) => .Some(move update)
+        .Err(_) => .None
+    }
+}
+
+pub fn Watcher.close(move w: Watcher) needs { wm.Win } {
+    let Watcher { updates, thread, stop, reload } = move w
+    let _ = wm.Win.set_event(stop)
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move updates)
+    let _ = wm.Win.close_handle(stop)
+    let _ = wm.Win.close_handle(reload)
+}
+
+priv fn watch(move job: Job) needs { wm.Win, std.sys.Fs } {
+    let Job { updates, path, last, thread, stop, changes, reload } = move job
+    let unreadable = false
+    let pending = true
+    let force = false
+    let retries: u32 = 0
+    let timed_out: u32 = 258
+    let forever: u32 = 0xffff_ffff
+    loop {
+        let event = wm.Win.wait_any(3, [stop, changes, reload], 0, if pending { SETTLE_MS } else { forever })
+        if event == 0 { break }
+        if event == 1 {
+            if wm.Win.watch_again(changes) == 0 {
+                tell(updates, thread, .Rejected("config watcher stopped: ${wm.win.last_reason()}"))
+                break
+            }
+            pending = true
+            retries = 0
+            continue
+        }
+        if event == 2 {
+            pending = true
+            force = true
+            retries = 0
+            continue
+        }
+        if event != timed_out {
+            tell(updates, thread, .Rejected("config watcher wait failed: ${wm.win.last_reason()}"))
+            break
+        }
+        let contents = read(path)
+        // Some editors briefly lock or remove the file. Retry only after a notification, a few times;
+        // no periodic wakeups while idle.
+        if contents is .Err(_) && retries < 4 {
+            retries += 1
+            continue
+        }
+        pending = false
+        retries = 0
+        match move contents {
+            .Ok(texts) => {
+                if !force && !unreadable && texts == last { continue }
+                unreadable = false
+                tell(updates, thread, parse(path, texts))
+                last = move texts
+            }
+            .Err(why) => {
+                // Says so once, until it can be read again.
+                if !force && unreadable { continue }
+                unreadable = true
+                tell(updates, thread, .Rejected(why))
+            }
+        }
+        force = false
+    }
+    let _ = wm.Win.unwatch(changes)
+    std.sync.Sink.release(move updates)
+}
+
+priv fn read(path: str) -> Result<wm.config.Texts, str> needs { std.sys.Fs } {
+    try { .Ok(wm.config.read_all(path)?) } catch { wm.Invalid { message } => .Err(message) }
+}
+
+priv fn parse(path: str, texts: wm.config.Texts) -> Update {
+    try { .Accepted(wm.config.Config.parse_with(texts.config, texts.setups)?) } catch {
+        wm.Invalid { message } => .Rejected("$path: $message")
+    }
+}
+
+priv fn tell(updates: std.sync.Sink<Update>, thread: u32, move update: Update) needs { wm.Win } {
+    let _ = updates.send(move update)
+    let _ = wm.Win.post_thread_message(thread, MESSAGE, 0, 0)
+}
