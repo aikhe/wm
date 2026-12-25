@@ -53,24 +53,12 @@ priv fn close_desk(move desk: std.sync.Mutex<wm.platform.Desk>) needs { wm.Win, 
 
 /// Runs a command, or returns the config to tile with.
 priv fn execute() -> Option<str> needs { wm.Win, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { wm.Invalid } {
-    let args: Vec<str> = []
-    let chosen: Option<str> = .None
-    let next: u64 = 0
-    while std.sys.Env.arg(next) is .Some(arg) {
-        next += 1
-        if arg != "--config" {
-            args.push(arg)
-            continue
-        }
-        let given = std.sys.Env.arg(next)
-        if chosen.is_some() || given.is_none() { fail wm.Invalid { message: "use --config PATH once" } }
-        chosen = given
-        next += 1
-    }
-    if args.contains("--help") || args.contains("-h") {
+    let given = wm.cli.Arguments.read()?
+    if given.wants_help() {
         wm.out.line(HELP)
         return .None
     }
+    let wm.cli.Arguments { words: args, config: chosen } = move given
     let command = if args.is_empty() { "" } else { args[0].clone() }
     if command == "config" {
         config(args, chosen)?
@@ -86,8 +74,7 @@ priv fn execute() -> Option<str> needs { wm.Win, std.Unsafe, std.sys.Env, std.sy
         status()?
         return .None
     }
-    // Without this, coordinates are scaled on monitors that aren't at 100%.
-    check_pixels_are_real()?
+    wm.cli.check_pixels_are_real()?
     if args.is_empty() { return .Some(config_path(chosen)?) }
     if args.len() == 1 && command == "doctor" {
         doctor(config_path(chosen)?)
@@ -99,22 +86,9 @@ priv fn execute() -> Option<str> needs { wm.Win, std.Unsafe, std.sys.Env, std.sy
     .None
 }
 
-/// Blood marks its programs as aware of each monitor's scaling, but a shell can override that.
-priv fn check_pixels_are_real() needs { wm.Win } fails { wm.Invalid } {
-    let per_monitor_v2: i64 = -4
-    if wm.Win.same_awareness(wm.Win.dpi_awareness(), per_monitor_v2) == 0 {
-        fail wm.Invalid { message: "Windows is scaling wm's coordinates; start it from PowerShell, not a shell that sets __COMPAT_LAYER" }
-    }
-}
-
 /// The config named on the command line or else the usual one, as an absolute path.
 priv fn config_path(chosen: Option<str>) -> str needs { wm.Win, std.sys.Env } fails { wm.Invalid } {
-    let path = if chosen is .Some(given) { given.clone() } else { wm.config.default_path()? }
-    let room: u32 = 4096
-    let buffer: Vec<u16> = Vec.filled(room.to_u64(), 0)
-    let length = wm.Win.full_path(wm.win.wide(path), room, mut buffer, .None)
-    if length == 0 || length >= room { fail wm.Invalid { message: "not a usable path: $path" } }
-    wm.win.narrow(buffer, length.to_u64())
+    wm.cli.absolute(if chosen is .Some(given) { given.clone() } else { wm.config.default_path()? })?
 }
 
 priv fn config(args: Vec<str>, chosen: Option<str>) needs { wm.Win, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { wm.Invalid } {
@@ -130,7 +104,7 @@ priv fn config(args: Vec<str>, chosen: Option<str>) needs { wm.Win, std.sys.Env,
         wm.out.line(if wm.config.init(path)? { "Created $path" } else { "Already exists: $path" })
     } else if command == "check" {
         let parsed = parse(path)?
-        check_pixels_are_real()?
+        wm.cli.check_pixels_are_real()?
         let _ = parsed.viewport(wm.platform.work_area()?)?
         wm.out.line("Valid: $path (${parsed.bindings.len()} hotkeys; availability checked when applied)")
     } else {

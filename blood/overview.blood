@@ -274,21 +274,16 @@ pub fn Overview.paint(o: Overview) needs { wm.Win } {
     let dc = wm.Win.begin_paint(o.window.handle, mut paint)
     let _ = wm.Win.select(dc, wm.Win.stock_object(gui_font))
     let _ = wm.Win.set_back_mode(dc, transparent)
-    fill(dc, o.screen, o.style.background)
+    wm.win.fill(dc, o.screen, o.style.background)
     let _ = wm.Win.set_text_color(dc, o.style.highlight)
     for i in 0..o.scene.rows.len() {
         let row = o.scene.rows[i]
-        fill(dc, row, if i == o.scene.active { o.style.active_workspace } else { o.style.workspace })
+        wm.win.fill(dc, row, if i == o.scene.active { o.style.active_workspace } else { o.style.workspace })
         let number = "${i + 1}"
         let _ = wm.Win.draw_text(dc, row.x - row.height / 8, row.y, wm.win.wide(number), number.len.to_i32())
     }
-    for rect in o.scene.blank { fill(dc, rect, o.style.card) }
+    for rect in o.scene.blank { wm.win.fill(dc, rect, o.style.card) }
     let _ = wm.Win.end_paint(o.window.handle, paint)
-}
-
-priv fn fill(dc: u64, rect: wm.layout.Rect, color: u32) needs { wm.Win } {
-    let _ = wm.Win.set_brush_color(dc, color)
-    let _ = wm.Win.fill(dc, wm.win.Bounds.of(rect), wm.Win.stock_object(wm.win.DC_BRUSH))
 }
 
 /// What is drawn at a point in the view, the window on top winning. Anywhere level with a workspace's row

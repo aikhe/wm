@@ -1,0 +1,33 @@
+namespace wm.panel.layout
+
+test "narrow bars cut modules short without overlap" {
+    let left: Vec<Item> = [Item { module: .Workspaces, width: 360 }, Item { module: .Mode, width: 70 }]
+    let center: Vec<Item> = [Item { module: .Title, width: 900 }]
+    let right: Vec<Item> = [Item { module: .Clock, width: 80 }]
+    for width in [1i32, 20, 200, 600, 1920] {
+        let cells = arrange(left, center, right, width, 8, 8)
+        cells.sort_by_key { cell => cell.x }
+        let end: i32 = 0
+        for cell in cells {
+            assert cell.x >= end && cell.width > 0
+            end = cell.x + cell.width
+        }
+        assert end <= width
+    }
+}
+
+test "the center is centered on the screen when it fits" {
+    let left: Vec<Item> = [Item { module: .Mode, width: 70 }]
+    let center: Vec<Item> = [Item { module: .Clock, width: 100 }]
+    let right: Vec<Item> = [Item { module: .Cpu, width: 40 }]
+    let cells = arrange(left, center, right, 1000, 8, 8)
+    assert cells == [Cell { module: .Mode, x: 8, width: 70 }, Cell { module: .Cpu, x: 952, width: 40 }, Cell { module: .Clock, x: 450, width: 100 }]
+}
+
+test "the page of workspaces always holds the active one" {
+    for active in 0u32..100 {
+        let page = workspace_page(active, 100, 12)
+        assert page.count == 12 && page.first <= active && active < page.first + 12 && page.first + 12 <= 100
+    }
+    assert workspace_page(2, 3, 12) == Page { first: 0, count: 3 }
+}

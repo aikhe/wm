@@ -83,3 +83,39 @@ test "stale commands are refused and a stalled bar gets one notification" {
         let _ = wm.Win.destroy_window(bar.handle)
     }
 }
+
+test "the bar's side reads, acknowledges and asks" {
+    provide { wm.Win, std.Unsafe, std.sys.Clock.Live } {
+        let host = Host.create("wm.bar.test.client")?
+        defer host.close()
+        wm.win.register(BAR_CLASS, wm.win.Class { procedure: wm.Win.inert().raw() })?
+        let bar = wm.win.create(BAR_CLASS, "fixture", 0, wm.layout.Rect { width: 1, height: 1 }, 0)?
+        // Only the real wm's window will do.
+        let refused = try {
+            let _ = Client.connect(host.window, bar)?
+            false
+        } catch { wm.Invalid { message } => message == "wm is not running" }
+        assert refused
+
+        host.publish(Snapshot { workspaces: 3 })
+        let Some(shared) = Shared.open(wm.Win.process_id(), false) else { assert false; return }
+        let client = Client { host: host.window, shared }
+        defer client.close()
+        let Some(reading) = client.read() else { assert false; return }
+        assert reading == Reading { revision: host.revision, state: Snapshot { workspaces: 3 } }
+
+        client.command(.Workspace(2), reading.revision)
+        client.command(.Overview, reading.revision)
+        client.command(.Agent(1), reading.revision)
+        client.acknowledge(bar, reading.revision)
+        let asked: Vec<Command> = []
+        let count: u64 = 0
+        let message = wm.win.Message {}
+        while wm.Win.peek_message(mut message, host.window.handle, 0, 0, 1) != 0 {
+            count += 1
+            if host.handle(message) is .Some(command) { asked.push(command) }
+        }
+        assert asked == [Command.Workspace(2), Command.Overview] && count == 3
+        let _ = wm.Win.destroy_window(bar.handle)
+    }
+}

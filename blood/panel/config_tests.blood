@@ -1,0 +1,72 @@
+namespace wm.panel.config
+
+/// Why the config is refused, or nothing if it isn't.
+priv fn refusal(text: str) -> str {
+    try {
+        let _ = Config.parse(text)?
+        ""
+    } catch { wm.Invalid { message } => message }
+}
+
+/// A file of the repository, wherever the tests run from.
+fn repo_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    std.sys.Fs.read_text(if std.sys.Fs.exists("../$path")? { "../$path" } else { path.clone() })?.replace("\r\n", "\n")
+}
+
+test "documented defaults match omitted settings and bar.default.toml" {
+    provide { std.sys.SystemFs } { assert repo_file("crates/bar/bar.default.toml")? == DEFAULT_CONFIG }
+    assert Config.parse(DEFAULT_CONFIG)? == Config.parse("")?
+}
+
+test "invalid customizations are rejected before they're applied" {
+    for (text, message) in [
+        ("[bar]\nheight=0", "bar.height must be between 16 and 200"),
+        ("[bar]\nmax_workspaces=65", "bar.max_workspaces must be between 1 and 64"),
+        ("[bar]\nworkspace_inset=14", "bar.workspace_inset must leave visible workspace buttons"),
+        ("[theme]\naccent='red'", "theme.accent must be a #RRGGBB color"),
+        ("[theme]\nicon_font=' '", "theme.icon_font must be a nonempty Windows font name (at most 31 UTF-16 units)"),
+        ("[theme]\nfont='12345678901234567890123456789012'", "theme.font must be a nonempty Windows font name (at most 31 UTF-16 units)"),
+        ("[theme]\nfont_size=80", "theme font sizes must fit inside bar.height (with 4px padding)"),
+        ("[modules]\nright=['title']", "duplicate module: Title"),
+        ("[modules]\nright=['tray']", "modules.right[0] must be workspaces, mode, title, clock, cpu or memory"),
+        ("[modules]\nmiddle=[]", "modules.middle: unknown setting"),
+        ("[clock]\nformat='{second}'", "clock.format accepts these placeholders: hour, minute, day, month, year, weekday, month_name"),
+        ("[clock]\nformat='oops}'", "unmatched } in clock.format"),
+        ("[clock]\nformat='{hour} {oops'", "unmatched { in clock.format"),
+        ("[clock]\nformat=\"a\\nb\"", "clock.format must be one line of at most 256 bytes"),
+        ("[bar]\nheigth=28", "bar.heigth: unknown setting"),
+        ("[cpu]\nupdate_interval_ms=0", "cpu.update_interval_ms must be between 500 and 60000"),
+        ("[memory]\nupdate_interval_ms=60001", "memory.update_interval_ms must be between 500 and 60000"),
+        ("[cpu]\nicon='12345678901234567'", "cpu.icon must be a short, single-line icon (or empty)"),
+        ("[cpu]\nformat='{used_gib}'", "cpu.format accepts these placeholders: percent"),
+        ("[memory]\nformat='{unknown}'", "memory.format accepts these placeholders: percent, used_gib, total_gib"),
+    ] {
+        assert refusal(text) == message
+    }
+    let config = Config.parse("[modules]\nright=[]")?
+    assert !config.has(.Clock) && config.has(.Title)
+}
+
+test "the clock pads the local time with zeros" {
+    let time = wm.win.LocalTime { year: 2026, month: 11, day: 16, hour: 8, minute: 3, weekday: 1 }
+    assert clock_text("{year}-{month}-{day} {hour}:{minute}", time) == "2026-11-16 08:03"
+    assert clock_text(Config.parse("")?.clock_format, time) == "Mon, 16 Nov 08:03"
+}
+
+test "the yasb theme keeps its compact sizes and separate intervals" {
+    let config = Config.parse(provide { std.sys.SystemFs } { repo_file("crates/bar/themes/yasb.toml")? })?
+    assert config.bar.height == 18 && config.theme.font_size == 11
+    assert config.center == [Module.Clock]
+    assert config.right == [Module.Cpu, Module.Memory]
+    assert config.cpu.update_interval_ms == 2000 && config.memory.update_interval_ms == 5000
+    assert config.colors.active_background == 0x3d3c3d
+    // Without one of its own, it's the accent.
+    assert Config.parse("")?.colors.active_background == 0xfab489
+}
+
+test "a blank font is the default and an installed one is kept" {
+    assert Config.parse("[theme]\nfont = ''")?.theme == Config.parse("")?.theme
+    assert Config.parse("")?.theme.font == DEFAULT_FONT
+    let theme = Config.parse("[theme]\nfont = ' Tahoma '\nfont_size = 12\nfont_weight = 700")?.theme
+    assert theme.font == "Tahoma" && theme.font_size == 12 && theme.font_weight == 700
+}

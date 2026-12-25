@@ -1,5 +1,5 @@
-/// The window manager's side of its link to `wm-bar`, `wm do`, `wm status` and `wm doctor`. It
-/// matches `crates/bar-protocol` word for word: build the bar from the same commit.
+/// The link between wm and `wm-bar`, `wm do`, `wm status` and `wm doctor`. It matches
+/// `crates/bar-protocol` word for word: build the bar from the same commit.
 ///
 /// wm is the only writer. Every word in the shared memory is an aligned 64-bit one, which x64 reads
 /// and writes whole, with fences keeping them in order.
@@ -294,18 +294,20 @@ fn Host.create(class: str) -> Host needs { wm.Win, std.Unsafe, std.sys.Clock } f
     }
     shared.set_started(unix_ms())
     let window = wm.win.create(class, "wm", 0, wm.layout.Rect {}, 0)?
-    let message = wm.Win.register_message(wm.win.wide("wm.bar.changed.v1"))
     Host {
         window,
         shared,
         subscriber: .None,
         pending: false,
-        message,
+        message: update_message(),
         revision: 0,
         last: .None,
         started: std.sys.Clock.now(),
     }
 }
+
+/// The message that tells the bar to read again, with wm's window, or zero when wm is closing.
+pub fn update_message() -> u32 needs { wm.Win } { wm.Win.register_message(wm.win.wide("wm.bar.changed.v1")) }
 
 pub fn unix_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
 
@@ -401,3 +403,42 @@ pub fn peek() -> Option<Peek> needs { wm.Win, std.Unsafe } {
         .None => .None
     }
 }
+
+/// The bar's side.
+pub struct Client {
+    pub host: wm.window.Window
+    priv shared: Shared
+}
+
+/// Asks the wm that owns `host` to tell the window `bar` about changes.
+pub fn Client.connect(host: wm.window.Window, bar: wm.window.Window) -> Client needs { wm.Win, std.Unsafe } fails { wm.Invalid } {
+    let process: u32 = 0
+    let _ = wm.Win.owner_of(host.handle, mut process)
+    if process == 0 || host.class() != HOST_CLASS { fail wm.Invalid { message: "wm is not running" } }
+    let .Some(shared) = Shared.open(process, false) else { fail wm.Invalid { message: wm.win.last_reason() } }
+    if wm.Win.post_message(host.handle, ATTACH, bar.handle, 0) == 0 {
+        let why = wm.win.last_reason()
+        shared.close()
+        fail wm.Invalid { message: why }
+    }
+    Client { host, shared }
+}
+
+pub fn Client.read(c: Client) -> Option<Reading> needs { std.Unsafe } { c.shared.read() }
+
+/// Says which revision the bar has read, so that wm can tell it about the next.
+pub fn Client.acknowledge(c: Client, bar: wm.window.Window, revision: u64) needs { wm.Win } {
+    let _ = wm.Win.post_message(c.host.handle, ACK, bar.handle, revision.to_i64())
+}
+
+/// Asks for something the user clicked while `revision` was showing.
+pub fn Client.command(c: Client, command: Command, revision: u64) needs { wm.Win } {
+    let code = match command {
+        .Workspace(index) => index + 1
+        .Overview => 0
+        .Agent(_) => return
+    }
+    let _ = wm.Win.post_message(c.host.handle, COMMAND, code, revision.to_i64())
+}
+
+pub fn Client.close(c: Client) needs { wm.Win, std.Unsafe } { c.shared.close() }

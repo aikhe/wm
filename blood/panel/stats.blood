@@ -1,0 +1,61 @@
+/// Processor and memory use, measured only while their modules are shown.
+namespace wm.panel.stats
+
+/// Time spent since Windows started, in its own ticks.
+@derive(Copy, Eq, Show)
+struct Times {
+    idle: u64
+    kernel: u64
+    user: u64
+}
+
+priv fn Times.read() -> Option<Times> needs { wm.Win } {
+    let t = Times { idle: 0, kernel: 0, user: 0 }
+    if wm.Win.system_times(mut t.idle, mut t.kernel, mut t.user) == 0 { .None } else { .Some(t) }
+}
+
+/// The percentage busy since `before`, or `None` when no time has passed or the counters went back.
+fn Times.usage_since(now: Times, before: Times) -> Option<u32> {
+    if now.idle < before.idle || now.kernel < before.kernel || now.user < before.user { return .None }
+    // Kernel time includes idle time already.
+    let total = now.kernel - before.kernel + (now.user - before.user)
+    if total == 0 { return .None }
+    let busy = total - std.num.min(now.idle - before.idle, total)
+    .Some(((busy * 200 + total) / (total * 2)).to_u32())
+}
+
+pub struct Sampler { priv previous: Option<Times> }
+
+pub fn Sampler.new() -> Sampler { Sampler { previous: .None } }
+
+/// The percentage busy since the last sample. The first one only starts the count.
+pub fn Sampler.sample(mut s: Sampler) -> Option<u32> needs { wm.Win } {
+    let .Some(now) = Times.read() else { return .None }
+    let before = s.previous
+    s.previous = .Some(now)
+    if before is .Some(earlier) { now.usage_since(earlier) } else { .None }
+}
+
+/// Physical memory, in bytes.
+@derive(Copy, Eq, Show)
+pub struct Memory {
+    pub used: u64
+    pub total: u64
+}
+
+pub fn Memory.read() -> Option<Memory> needs { wm.Win } {
+    let status = wm.win.MemoryStatus {}
+    if wm.Win.memory_status(mut status) == 0 { return .None }
+    .Some(Memory { used: status.total - std.num.min(status.available, status.total), total: status.total })
+}
+
+pub fn Memory.format(m: Memory, format: str) -> str {
+    let percent = if m.total == 0 {
+        "--"
+    } else {
+        std.text.fmt_f64_fixed_ties_even(std.f64.clamp(m.used.to_f64() * 100.0 / m.total.to_f64(), 0.0, 100.0), 0)
+    }
+    format.replace("{percent}", percent).replace("{used_gib}", gib(m.used)).replace("{total_gib}", gib(m.total))
+}
+
+priv fn gib(bytes: u64) -> str { std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / 1073741824.0, 1) }

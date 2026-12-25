@@ -1,0 +1,45 @@
+/// What both programs' command lines have in common.
+namespace wm.cli
+
+pub struct Arguments {
+    pub words: Vec<str>
+    /// Given with `--config`.
+    pub config: Option<str>
+}
+
+pub fn Arguments.read() -> Arguments needs { std.sys.Env } fails { wm.Invalid } {
+    let words: Vec<str> = []
+    let config: Option<str> = .None
+    let next: u64 = 0
+    while std.sys.Env.arg(next) is .Some(arg) {
+        next += 1
+        if arg != "--config" {
+            words.push(arg)
+            continue
+        }
+        let given = std.sys.Env.arg(next)
+        if config.is_some() || given.is_none() { fail wm.Invalid { message: "use --config PATH once" } }
+        config = given
+        next += 1
+    }
+    Arguments { words, config }
+}
+
+pub fn Arguments.wants_help(a: Arguments) -> bool { a.words.contains("--help") || a.words.contains("-h") }
+
+pub fn absolute(path: str) -> str needs { wm.Win } fails { wm.Invalid } {
+    let room: u32 = 4096
+    let buffer: Vec<u16> = Vec.filled(room.to_u64(), 0)
+    let length = wm.Win.full_path(wm.win.wide(path), room, mut buffer, .None)
+    if length == 0 || length >= room { fail wm.Invalid { message: "not a usable path: $path" } }
+    wm.win.narrow(buffer, length.to_u64())
+}
+
+/// Blood marks its programs as aware of each monitor's scaling, but a shell can override that. Coordinates
+/// would then be scaled on monitors that aren't at 100%.
+pub fn check_pixels_are_real() needs { wm.Win } fails { wm.Invalid } {
+    let per_monitor_v2: i64 = -4
+    if wm.Win.same_awareness(wm.Win.dpi_awareness(), per_monitor_v2) == 0 {
+        fail wm.Invalid { message: "Windows is scaling this program's coordinates; start it from PowerShell, not a shell that sets __COMPAT_LAYER" }
+    }
+}

@@ -1,0 +1,66 @@
+/// Where modules go. The side groups get their natural width; the center one is centered on the screen when
+/// it fits and otherwise stays between them.
+namespace wm.panel.layout
+
+@derive(Copy, Eq, Show)
+pub struct Cell {
+    pub module: wm.panel.config.Module
+    pub x: i32
+    pub width: i32
+}
+
+/// A module and its natural width.
+@derive(Copy, Eq, Show)
+pub struct Item {
+    pub module: wm.panel.config.Module
+    pub width: i32
+}
+
+pub fn arrange(left: Vec<Item>, center: Vec<Item>, right: Vec<Item>, width: i32, padding: i32, gap: i32) -> Vec<Cell> {
+    let cells: Vec<Cell> = []
+    let start = std.num.max(std.num.min(padding, width / 2), 0)
+    let end = std.num.max(width - start, start)
+
+    let left_end = std.num.min(start + total(left, gap), end)
+    place(mut cells, left, start, left_end, gap)
+    let after_left = left_end + if left.is_empty() { 0 } else { gap }
+    let right_start = std.num.min(std.num.max(end - total(right, gap), after_left), end)
+    place(mut cells, right, right_start, end, gap)
+
+    let from = std.num.min(after_left, right_start)
+    let to = std.num.max(right_start - if right.is_empty() { 0 } else { gap }, from)
+    let center_width = std.num.max(std.num.min(total(center, gap), to - from), 0)
+    let center_start = std.num.clamp((width - center_width) / 2, from, to - center_width)
+    place(mut cells, center, center_start, center_start + center_width, gap)
+    cells
+}
+
+priv fn total(items: Vec<Item>, gap: i32) -> i32 {
+    if items.is_empty() { return 0 }
+    let width = (items.len() - 1).to_i32() * gap
+    for item in items { width += item.width }
+    width
+}
+
+priv fn place(mut cells: Vec<Cell>, items: Vec<Item>, start: i32, end: i32, gap: i32) {
+    let x = start
+    for item in items {
+        let width = std.num.max(std.num.min(item.width, end - x), 0)
+        if width > 0 { cells.push(Cell { module: item.module, x, width }) }
+        x += width + gap
+    }
+}
+
+/// The workspaces that have buttons.
+@derive(Copy, Eq, Show)
+pub struct Page {
+    pub first: u32
+    pub count: u32
+}
+
+/// Up to `limit` workspaces of `count`, around the active one.
+pub fn workspace_page(active: u32, count: u32, limit: u32) -> Page {
+    let visible = std.num.min(count, limit)
+    let before = std.num.min(active, visible / 2)
+    Page { first: std.num.min(active - before, count - visible), count: visible }
+}

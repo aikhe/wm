@@ -15,7 +15,7 @@ test "the overview uses rebound keys and keeps navigation and exit available" {
 }
 
 test "clicks left of and above the main screen keep their sign" {
-    assert signed_word(0xffff_fff6) == -10
-    assert signed_word(0xffff_fff6 >> 16) == -1
-    assert signed_word(0x0064_00c8 >> 16) == 100
+    assert wm.win.signed_word(0xffff_fff6) == -10
+    assert wm.win.signed_word(0xffff_fff6 >> 16) == -1
+    assert wm.win.signed_word(0x0064_00c8 >> 16) == 100
 }

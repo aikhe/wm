@@ -372,7 +372,7 @@ priv fn check_rule(rule: WindowRule, index: u64, workspaces: Vec<str>) fails { w
     }
 }
 
-priv fn range(name: str, value: i32, min: i32, max: i32) fails { wm.Invalid } {
+pub fn range(name: str, value: i32, min: i32, max: i32) fails { wm.Invalid } {
     if value < min || value > max { fail invalid("$name must be between $min and $max") }
 }
 
@@ -391,7 +391,8 @@ priv fn fraction(name: str, text: str, zero: bool) -> wm.layout.Fraction fails {
     fail invalid("$name: `$text` must be a fraction $from..1, e.g. \"1/2\" (denominator 1..10000)")
 }
 
-priv fn color(name: str, text: str) -> u32 fails { wm.Invalid } {
+/// A `#RRGGBB` color as Win32 takes it.
+pub fn color(name: str, text: str) -> u32 fails { wm.Invalid } {
     let bytes: [u8] = text
     if bytes.len != 7 || bytes[0] != '#' { fail invalid("$name must be a #RRGGBB color") }
     let color: u32 = 0
@@ -417,19 +418,7 @@ pub fn default_path() -> str needs { std.sys.Env } fails { wm.Invalid } {
 }
 
 /// Create once, without truncating an existing user's file. Returns `false` if there is one.
-pub fn init(path: str) -> bool needs { std.sys.Fs } fails { wm.Invalid } {
-    let folder = wm.files.folder_of(path)
-    wm.files.make_folders(folder) catch { std.sys.IoError { kind, .. } => fail invalid("$folder: $kind") }
-    try {
-        let file = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
-        defer std.sys.Fs.close_quiet(move file)
-        std.sys.Fs.write_all(file, DEFAULT_CONFIG)?
-        true
-    } catch {
-        std.sys.IoError { kind: .Exists, .. } => false
-        std.sys.IoError { kind, .. } => fail invalid("$path: $kind")
-    }
-}
+pub fn init(path: str) -> bool needs { std.sys.Fs } fails { wm.Invalid } { wm.files.create(path, DEFAULT_CONFIG)? }
 
 pub fn read(path: str) -> str needs { std.sys.Fs } fails { wm.Invalid } {
     std.sys.Fs.read_text(path) catch {

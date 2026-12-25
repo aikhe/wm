@@ -1,8 +1,8 @@
-/// `wm`: the window manager. The modules match the Rust ones of the same names in `src/`.
+/// Two programs: `wm.main` is the window manager and `wm.panel.main` is `wm-bar`. The modules match the
+/// Rust ones of the same names in `src/` and `crates/bar/src/`.
 Package {
     name: "wm"
     toolchain: "0.0.23"
-    entry: "wm.main"
     caps: [.Env, .Fs, .Stdio, .Clock, .Scheduler]
     deps: [Dep { name: "toml", source: .Blood }]
     ffi: Ffi {
@@ -25,6 +25,9 @@ Package {
             "FindFirstChangeNotificationW", "FindNextChangeNotification", "FindCloseChangeNotification", "CreateFileMappingW",
             "OpenFileMappingW", "MapViewOfFile", "UnmapViewOfFile", "RegisterRawInputDevices", "GetRawInputData",
             "GetRawInputDeviceInfoW", "HidP_GetCaps", "HidP_GetValueCaps", "HidP_GetUsageValue", "HidP_GetUsages",
+            "SHAppBarMessage", "SetTimer", "KillTimer", "PostQuitMessage", "MsgWaitForMultipleObjectsEx", "GetLocalTime",
+            "GetSystemTimes", "GlobalMemoryStatusEx", "GetDC", "ReleaseDC", "CreateCompatibleBitmap", "BitBlt", "CreateFontW",
+            "GetTextFaceW", "GetTextExtentPoint32W", "DrawTextW", "EnumFontFamiliesExW", "GetPixel", "GetFontData",
         ]
         windows: Link { libs: ["user32", "gdi32", "ole32", "shell32", "shlwapi", "dwmapi", "hid"] }
     }

@@ -1,0 +1,100 @@
+/// The bar's message loop. One thread sleeps until there's a message or a file in the config's folder changes.
+namespace wm.panel.run
+
+/// Lets an editor finish saving.
+priv const SETTLE_MS: u32 = 150
+
+/// Shows the bar until it's closed.
+pub fn show(path: str, text: str) needs { wm.Win, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { wm.Invalid } {
+    let config = parse(path, text)?
+    let folder = wm.files.folder_of(path)
+    let names: u32 = 1
+    let sizes: u32 = 8
+    let writes: u32 = 16
+    let changes = wm.Win.watch_folder(wm.win.wide(folder), 0, names | sizes | writes)
+    if changes == 0xffff_ffff_ffff_ffff { fail wm.Invalid { message: "couldn't watch $folder: ${wm.win.last_reason()}" } }
+    defer { let _ = wm.Win.unwatch(changes) }
+    let view = wm.panel.view.View.new(config)?
+    defer view.close()
+    wm.out.line("Bar config: $path (reloads on save).")
+    wm.out.line("Set wm's layout.reserved_top = ${view.config.bar.height}. Start/stop either process independently.")
+
+    let update = wm.bar.update_message()
+    let last = text.clone()
+    let message = wm.win.Message {}
+    let forever: u32 = 0xffff_ffff
+    let any_input: u32 = 0x4ff
+    let even_if_seen: u32 = 4
+    let remove: u32 = 1
+    loop {
+        let event = wm.Win.wait_or_input(1, [changes], forever, any_input, even_if_seen)
+        if event == 0xffff_ffff { fail wm.Invalid { message: wm.win.last_reason() } }
+        if event == 0 {
+            if wm.Win.watch_again(changes) == 0 { fail wm.Invalid { message: "couldn't keep watching $folder: ${wm.win.last_reason()}" } }
+            if wm.Win.set_timer(view.window.handle, wm.panel.view.RELOAD_TIMER, SETTLE_MS, 0) == 0 {
+                fail wm.Invalid { message: "couldn't wait to reload the config: ${wm.win.last_reason()}" }
+            }
+        }
+        while wm.Win.peek_message(mut message, 0, 0, 0, remove) != 0 {
+            if message.message == wm.win.WM_QUIT || message.message == wm.win.WM_CLOSE { return }
+            if message.message == wm.win.WM_TIMER && message.wparam == wm.panel.view.RELOAD_TIMER {
+                let _ = wm.Win.kill_timer(view.window.handle, wm.panel.view.RELOAD_TIMER)
+                reload(mut view, path, mut last)
+            } else if message.message == update {
+                // Zero, or another wm's window, when the one the bar knew is closing or gone.
+                if message.wparam == 0 || message.wparam != view.host() { view.connect() } else { view.update_state(true) }
+            } else {
+                dispatch(mut view, message)
+            }
+        }
+    }
+}
+
+fn parse(path: str, text: str) -> wm.panel.config.Config fails { wm.Invalid } {
+    wm.panel.config.Config.parse(text) catch { wm.Invalid { message } => fail wm.Invalid { message: "$path: $message" } }
+}
+
+/// wm keeps its own files in the same folder, so most changes there aren't to the bar's config.
+priv fn reload(mut view: wm.panel.view.View, path: str, mut last: str) needs { wm.Win, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let text = wm.config.read(path)?
+        if text == last { return }
+        last = text.clone()
+        view.apply(parse(path, text)?)?
+    } catch {
+        wm.Invalid { message } => std.sys.Stdio.eprintln("Bar config reload rejected; previous settings kept: $message")
+    }
+}
+
+priv fn dispatch(mut view: wm.panel.view.View, message: wm.win.Message) needs { wm.Win, std.Unsafe, std.sys.Stdio } {
+    let (x, y) = (wm.win.signed_word(message.lparam), wm.win.signed_word(message.lparam >> 16))
+    if message.hwnd == 0 {
+        if message.message != wm.events.MESSAGE { return }
+        // Late ones may be about a window the bar has moved on from.
+        let window = message.lparam.to_u64()
+        let kind = message.wparam.to_u32()
+        if kind == wm.panel.view.NAME_CHANGED && window == view.title_window { view.update_title() }
+        if kind == wm.panel.view.DESTROYED && window == view.host() { view.connect() }
+    } else if message.message == wm.win.WM_PAINT {
+        view.paint()
+    } else if message.message == wm.win.WM_LBUTTONDOWN {
+        view.click(x, y)
+    } else if message.message == wm.win.WM_MOUSEWHEEL {
+        // Its position is on the screen rather than in the window.
+        let at = view.window.bounds()
+        view.scroll(x - at.x, y - at.y, wm.win.signed_word((message.wparam >> 16).to_i64()) > 0)
+    } else if message.message == wm.win.WM_TIMER && message.wparam == wm.panel.view.CLOCK_TIMER {
+        view.update_clock()
+    } else if message.message == wm.win.WM_TIMER && message.wparam == wm.panel.view.CPU_TIMER {
+        view.update_cpu()
+    } else if message.message == wm.win.WM_TIMER && message.wparam == wm.panel.view.MEMORY_TIMER {
+        view.update_memory()
+    } else if message.message == wm.panel.view.FULLSCREEN_CHANGED {
+        view.set_fullscreen(message.lparam != 0)
+    } else if message.message == wm.panel.view.SYSTEM_CHANGED {
+        view.update_clock()
+        view.reposition() catch { wm.Invalid { message: why } => std.sys.Stdio.eprintln("Couldn't reposition bar: $why") }
+    } else {
+        let _ = wm.Win.dispatch_message(message)
+    }
+}

@@ -1,0 +1,19 @@
+namespace wm.panel.stats
+
+test "idle time is part of kernel time and counters can go back" {
+    let before = Times { idle: 100, kernel: 200, user: 300 }
+    assert Times { idle: 160, kernel: 280, user: 320 }.usage_since(before) == .Some(40)
+    assert Times { idle: 200, kernel: 300, user: 300 }.usage_since(before) == .Some(0)
+    assert Times { idle: 100, kernel: 200, user: 400 }.usage_since(before) == .Some(100)
+    assert before.usage_since(before) == .None
+    assert Times { idle: 0, kernel: 0, user: 0 }.usage_since(before) == .None
+}
+
+test "physical memory is shown as used, total and percentage" {
+    let memory = Memory { used: 6442450944, total: 17179869184 }
+    assert memory.format("{used_gib}/{total_gib} GiB ({percent}%)") == "6.0/16.0 GiB (38%)"
+    provide { wm.Win } {
+        let Some(real) = Memory.read() else { assert false; return }
+        assert real.total > 0 && real.used <= real.total
+    }
+}

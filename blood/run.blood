@@ -133,7 +133,7 @@ priv fn dispatch(
             let bindings = desk.with { mut d => d.hotkeys.bindings.clone() }
             action = overview_action((message.wparam & 0xffff).to_u32(), held_modifiers(), bindings, m.config.overview)
         } else if message.message == wm.win.WM_LBUTTONDOWN {
-            m.click(signed_word(message.lparam), signed_word(message.lparam >> 16))
+            m.click(wm.win.signed_word(message.lparam), wm.win.signed_word(message.lparam >> 16))
         } else if message.message == wm.win.WM_PAINT {
             desk.with { mut d => d.overview.paint() }
         }
@@ -162,12 +162,6 @@ priv fn agent(mut m: wm.manager.Manager, watcher: view wm.watcher.Watcher, index
         return false
     }
     m.perform(action)
-}
-
-/// The low word of a message's parameter, which holds a signed coordinate.
-priv fn signed_word(parameter: i64) -> i32 {
-    let word = parameter & 0xffff
-    (if word >= 0x8000 { word - 0x10000 } else { word }).to_i32()
 }
 
 /// The modifiers held down, as hotkeys have them.
