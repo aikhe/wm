@@ -1,0 +1,139 @@
+namespace wm.layout
+
+priv const VIEWPORT: Rect = Rect { x: 0, y: 0, width: 1000, height: 600 }
+
+priv fn strip_of(windows: Vec<u32>) -> Strip<u32> {
+    let strip: Strip<u32> = Strip.new(VIEWPORT, 10, Options.default())
+    for window in windows { strip.insert(window, .None) }
+    strip
+}
+
+priv fn rects(strip: Strip<u32>) -> Vec<Rect> {
+    [placement.rect ?? Rect {} for placement in strip.placements(0)]
+}
+
+priv fn xs(strip: Strip<u32>) -> Vec<i32> { [rect.x for rect in rects(strip)] }
+
+priv fn widths(strip: Strip<u32>) -> Vec<i32> { [rect.width for rect in rects(strip)] }
+
+priv fn order(strip: Strip<u32>) -> Vec<u32> { [placement.window for placement in strip.placements(0)] }
+
+test "a column opens at a remembered width that fits" {
+    let strip = strip_of([])
+    strip.insert(1, .Some(Width { pixels: 700, full: false }))
+    strip.insert(2, .Some(Width { pixels: 5000, full: false }))
+    assert widths(strip) == [700, 980]
+}
+
+test "two columns fill the viewport" {
+    assert rects(strip_of([1, 2])) == [
+        Rect { x: 10, y: 10, width: 485, height: 580 },
+        Rect { x: 505, y: 10, width: 485, height: 580 },
+    ]
+}
+
+test "scrolls only far enough to show the focused column" {
+    let strip = strip_of([1, 2, 3])
+    assert xs(strip) == [-485, 10, 505]
+
+    let _ = strip.focus_toward(.Back)
+    // Already on screen, so nothing moves.
+    assert xs(strip) == [-485, 10, 505]
+
+    let _ = strip.focus_toward(.Back)
+    assert xs(strip) == [10, 505, 1000]
+}
+
+test "only columns inside the viewport are visible" {
+    let visible = [placement.visible for placement in strip_of([1, 2, 3]).placements(0)]
+    assert visible == [false, true, true]
+}
+
+test "focus and move wrap round the ends" {
+    let strip = strip_of([1, 2, 3])
+    let _ = strip.focus_toward(.Forward)
+    assert strip.focused_window() == .Some(1)
+    let _ = strip.focus_toward(.Back)
+    assert strip.focused_window() == .Some(3)
+
+    let _ = strip.move_toward(.Forward)
+    assert order(strip) == [3, 1, 2]
+    let _ = strip.move_toward(.Back)
+    assert order(strip) == [1, 2, 3]
+    // Focus stays on the moved column.
+    assert strip.focused_window() == .Some(3)
+}
+
+test "a lone column has nowhere to go" {
+    let strip = strip_of([1])
+    assert !strip.focus_toward(.Forward)
+    assert !strip.move_toward(.Back)
+}
+
+test "removing a column keeps focus on the same window" {
+    let strip = strip_of([1, 2, 3])
+    let _ = strip.remove(1)
+    assert strip.focused_window() == .Some(3)
+
+    let _ = strip.remove(3)
+    // Focus falls to the neighbour.
+    assert strip.focused_window() == .Some(2)
+}
+
+test "width cycles through the presets and wraps" {
+    let strip = strip_of([1])
+
+    assert widths(strip) == [485]
+    let _ = strip.cycle_width()
+    assert widths(strip) == [650]
+    let _ = strip.cycle_width()
+    assert widths(strip) == [320]
+    // Three thirds fill the viewport.
+    assert 320 * 3 + 10 * 4 == VIEWPORT.width
+}
+
+test "a full column returns to the width it had" {
+    let strip = strip_of([1])
+    let _ = strip.resize(10)
+
+    let _ = strip.toggle_full()
+    assert widths(strip) == [980]
+    let _ = strip.toggle_full()
+    assert widths(strip) == [585]
+
+    let _ = strip.toggle_full()
+    let _ = strip.resize(-10)
+    // Resizing starts from the full width.
+    assert widths(strip) == [880]
+}
+
+test "mode keys switch a mode on and back off" {
+    assert Mode.Tiled.toggled(.Floating) == .Floating
+    assert Mode.Floating.toggled(.Floating) == .Tiled
+    // The floating key tiles.
+    assert Mode.OnTop.toggled(.Floating) == .Tiled
+
+    // Floats it on the way.
+    assert Mode.Tiled.toggled(.OnTop) == .OnTop
+    assert Mode.OnTop.toggled(.OnTop) == .Floating
+    // Stays pinned, no longer on top.
+    assert Mode.OnTop.toggled(.Sticky) == .Sticky
+}
+
+test "resizing steps by a share of the viewport within limits" {
+    let strip = strip_of([1])
+
+    let _ = strip.resize(10)
+    assert widths(strip) == [585]
+    let _ = strip.cycle_width()
+    // Presets pick up from any width.
+    assert widths(strip) == [650]
+
+    while strip.resize(10) {}
+    // The viewport less a gap each side.
+    assert widths(strip) == [980]
+
+    while strip.resize(-10) {}
+    // A tenth of the viewport.
+    assert widths(strip) == [100]
+}

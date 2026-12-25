@@ -1,0 +1,62 @@
+namespace wm.rules
+
+test "rules survive being saved and read back" {
+    let text = "tiled\tDiscord.exe\tChrome_WidgetWin_1\t@chat\ntop\tmpv.exe\tmpv\nfloat\tscrcpy.exe\tSDL_app\t640\ntiled\twezterm-gui.exe\torg.wezfurlong.wezterm\t1264\tfull\t@code\n"
+    assert render(parse(text)) == text
+}
+
+test "lines that are not rules are skipped" {
+    let rules = parse("# mine\nwide\ta.exe\tA\nfloat\tb.exe\n\nsticky\tc.exe\tC\n")
+    assert rules.len() == 1
+    assert rules.get_cloned(Kind { exe: "c.exe", class: "C" }) == .Some(Rule.opening(.Sticky))
+}
+
+test "odd lines read as the Rust version reads them" {
+    // `\r` belongs to the line ending only before `\n`. The last line keeps it.
+    assert render(parse("top\ta\tA\r\nfloat\tb\tB\r")) == "top\ta\tA\nfloat\tb\tB\r\n"
+    // A field that isn't a width leaves the one before it, and `full` alone means nothing.
+    assert render(parse("tiled\ta\tA\t+640\twide\t\t99999999999")) == "tiled\ta\tA\t640\n"
+    assert render(parse("tiled\ta\tA\tfull\ntiled\tb\tB\tfull\t-5\t 7\t1_0")) == "tiled\ta\tA\ntiled\tb\tB\t-5\tfull\n"
+    // The last rule for a kind wins, and rules sort by program, then class.
+    assert render(parse("top\tb\tB\ntop\ta\tZ\ntop\ta\tA\nfloat\tb\tB\t@")) == "top\ta\tA\ntop\ta\tZ\nfloat\tb\tB\t@\n"
+}
+
+test "only changed rules are written, making the folder" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let rules = Rules.read(.Some("/data/wm/rules.txt"))
+        let program: Option<str> = .Some("a.exe")
+        rules.set_by(program, "A", Rule.opening(.Tiled), .Tiled)
+        rules.set_by(.None, "A", Rule.opening(.Sticky), .Tiled)
+        rules.save()
+        assert !std.sys.Fs.exists("/data/wm/rules.txt")?
+
+        rules.set_by(program, "A", Rule.opening(.Sticky), .Tiled)
+        assert rules.get_by(program, "A", .Tiled).mode == .Sticky
+        assert rules.get_by(.None, "A", .Tiled).mode == .Tiled
+        rules.save()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert std.sys.Fs.read_text("/data/wm/rules.txt")? == "sticky\ta.exe\tA\n"
+
+        let again = Rules.read(.Some("/data/wm/rules.txt"))
+        assert again.get_by(program, "A", .Tiled).mode == .Sticky
+        again.set_by(program, "A", Rule.opening(.Tiled), .Tiled)
+        again.save()
+        assert std.sys.Fs.read_text("/data/wm/rules.txt")? == ""
+    }
+}
+test "the missing folders are made under a real Windows path" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let folder = temp.path().replace("/", "\\")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("APPDATA", "$folder\\not\\there")
+            let program: Option<str> = .Some("a.exe")
+            let rules = Rules.load()
+            rules.set_by(program, "A", Rule.opening(.OnTop), .Tiled)
+            rules.save()
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            assert Rules.load().get_by(program, "A", .Tiled).mode == .OnTop
+        }
+    }
+}

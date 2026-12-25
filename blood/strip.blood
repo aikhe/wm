@@ -1,0 +1,275 @@
+namespace wm.layout
+
+@derive(Copy)
+pub struct Column<W> {
+    pub window: W
+    pub width: Width
+}
+
+/// The narrowest and widest a column can be.
+@derive(Copy)
+pub struct Limits {
+    pub narrowest: i32
+    pub widest: i32
+}
+
+pub fn Limits.clamp(limits: Limits, pixels: i32) -> i32 {
+    std.num.clamp(pixels, limits.narrowest, limits.widest)
+}
+
+/// A row of full-height columns that can be wider than the screen. The viewport stays put and the
+/// row scrolls under it to keep the focused column visible.
+///
+/// Generic over the window handle so the layout can be tested without Win32.
+pub struct Strip<W> {
+    pub viewport: Rect
+    pub gap: i32
+    pub options: Options
+    pub columns: Vec<Column<W>>
+    pub focused: u64
+    /// How far the row has scrolled left under the viewport.
+    pub scroll: i32
+}
+
+pub fn Strip.new<W: Copy + Eq + Storable>(viewport: Rect, gap: i32, move options: Options) -> Strip<W> {
+    Strip { viewport, gap, options, columns: [], focused: 0, scroll: 0 }
+}
+
+pub fn Strip.is_empty<W: Copy + Eq + Storable>(s: Strip<W>) -> bool { s.columns.is_empty() }
+
+pub fn Strip.contains<W: Copy + Eq + Storable>(s: Strip<W>, window: W) -> bool {
+    s.position(window).is_some()
+}
+
+pub fn Strip.focused_window<W: Copy + Eq + Storable>(s: Strip<W>) -> Option<W> {
+    if s.focused < s.columns.len() { .Some(s.columns[s.focused].window) } else { .None }
+}
+
+/// The width of the window's column, or `None` if it isn't in the strip.
+pub fn Strip.width<W: Copy + Eq + Storable>(s: Strip<W>, window: W) -> Option<Width> {
+    let .Some(index) = s.position(window) else { return .None }
+    .Some(s.columns[index].width)
+}
+
+/// Adds a column for the window at the given width, kept within what fits, or at the default one.
+/// See `insert_column`.
+pub fn Strip.insert<W: Copy + Eq + Storable>(mut s: Strip<W>, window: W, width: Option<Width>) {
+    let fitted = s.fit(width)
+    s.insert_column(Column { window, width: fitted })
+}
+
+/// Adds a column for the window at `index`, keeping focus on the column that had it.
+pub fn Strip.put<W: Copy + Eq + Storable>(mut s: Strip<W>, index: u64, window: W, width: Option<Width>) {
+    let fitted = s.fit(width)
+    let at = std.num.min(index, s.columns.len())
+    if at <= s.focused && !s.columns.is_empty() { s.focused += 1 }
+    column_in(mut s.columns, at, Column { window, width: fitted })
+    s.reveal_focused()
+}
+
+/// The given width kept within what fits, or the default one.
+priv fn Strip.fit<W: Copy + Eq + Storable>(s: Strip<W>, width: Option<Width>) -> Width {
+    match width {
+        .Some(w) => Width { pixels: s.limits().clamp(w.pixels), full: w.full }
+        .None => Width { pixels: s.default_width(), full: false }
+    }
+}
+
+pub fn Strip.default_width<W: Copy + Eq + Storable>(s: Strip<W>) -> i32 {
+    s.limits().clamp(s.preset(s.options.default_width))
+}
+
+/// Adds the column to the right of the focused one and focuses it.
+pub fn Strip.insert_column<W: Copy + Eq + Storable>(mut s: Strip<W>, move column: Column<W>) {
+    s.focused = if s.columns.is_empty() { 0 } else { s.focused + 1 }
+    column_in(mut s.columns, s.focused, column)
+    s.reveal_focused()
+}
+
+/// Removes the window's column. Returns `false` if it isn't in the strip.
+pub fn Strip.remove<W: Copy + Eq + Storable>(mut s: Strip<W>, window: W) -> bool {
+    let .Some(index) = s.position(window) else { return false }
+    let _ = s.take(index)
+    true
+}
+
+pub fn Strip.take_focused<W: Copy + Eq + Storable>(mut s: Strip<W>) -> Option<Column<W>> {
+    if s.is_empty() { return .None }
+    .Some(s.take(s.focused))
+}
+
+/// Focuses the window's column. Returns `false` if it isn't in the strip.
+pub fn Strip.focus<W: Copy + Eq + Storable>(mut s: Strip<W>, window: W) -> bool {
+    let .Some(index) = s.position(window) else { return false }
+    s.focused = index
+    s.reveal_focused()
+    true
+}
+
+/// Focuses the neighbouring column, wrapping round at the ends. Returns `false` when there is no
+/// other column.
+pub fn Strip.focus_toward<W: Copy + Eq + Storable>(mut s: Strip<W>, step: Step) -> bool {
+    let .Some(target) = step.from(s.focused, s.columns.len(), s.options.wrap_focus) else {
+        return false
+    }
+    s.focused = target
+    s.reveal_focused()
+    true
+}
+
+/// Moves the focused column past its neighbour, keeping it focused. At an end it wraps round to the
+/// other one. Returns `false` when there is no other column.
+pub fn Strip.move_toward<W: Copy + Eq + Storable>(mut s: Strip<W>, step: Step) -> bool {
+    let .Some(target) = step.from(s.focused, s.columns.len(), s.options.wrap_move) else {
+        return false
+    }
+    let column = column_out(mut s.columns, s.focused)
+    column_in(mut s.columns, target, column)
+    s.focused = target
+    s.reveal_focused()
+    true
+}
+
+/// Steps the focused column to the next wider preset, wrapping round to the narrowest. Returns
+/// `false` if the strip is empty.
+pub fn Strip.cycle_width<W: Copy + Eq + Storable>(mut s: Strip<W>) -> bool {
+    let .Some(pixels) = s.focused_span() else { return false }
+    let limits = s.limits()
+    let presets = [limits.clamp(s.preset(fraction)) for fraction in s.options.widths]
+    let next = presets[0]
+    for preset in presets {
+        if preset > pixels {
+            next = preset
+            break
+        }
+    }
+    s.rewidth(next)
+}
+
+/// Widens the focused column by a percentage of the viewport, or narrows it when negative, between
+/// a tenth of the viewport and all of it. Returns `false` if the width didn't change.
+pub fn Strip.resize<W: Copy + Eq + Storable>(mut s: Strip<W>, percent: i32) -> bool {
+    let .Some(pixels) = s.focused_span() else { return false }
+    let step = s.viewport.width * percent / 100
+    s.rewidth(s.limits().clamp(pixels + step))
+}
+
+/// Makes the focused column fill the viewport, or puts it back to the width it had. Returns `false`
+/// if the strip is empty.
+pub fn Strip.toggle_full<W: Copy + Eq + Storable>(mut s: Strip<W>) -> bool {
+    if s.is_empty() { return false }
+    s.columns[s.focused].width.full = !s.columns[s.focused].width.full
+    s.reveal_focused()
+    true
+}
+
+/// Where every window goes. Columns scrolled out of view get rectangles beyond the viewport's edges
+/// and aren't visible. A strip doesn't know its place in the stack, so the caller says which
+/// `workspace` it is.
+pub fn Strip.placements<W: Copy + Eq + Storable>(s: Strip<W>, workspace: u64) -> Vec<Placement<W>> {
+    let start = s.viewport.x
+    let end = s.viewport.x + s.viewport.width
+    let left = start + s.gap - s.scroll
+    let placed: Vec<Placement<W>> = Vec.with_capacity(s.columns.len())
+    for column in s.columns {
+        let rect = Rect {
+            x: left,
+            y: s.viewport.y + s.gap,
+            width: s.span(column),
+            height: s.viewport.height - 2 * s.gap,
+        }
+        left += rect.width + s.gap
+        placed.push(Placement {
+            window: column.window.clone(),
+            workspace,
+            rect: .Some(rect),
+            visible: rect.x < end && rect.x + rect.width > start,
+        })
+    }
+    placed
+}
+
+pub fn Strip.position<W: Copy + Eq + Storable>(s: Strip<W>, window: W) -> Option<u64> {
+    for i in 0..s.columns.len() {
+        if s.columns[i].window == window { return .Some(i) }
+    }
+    .None
+}
+
+/// Removes the column at `index`. Focus stays on the same window, or moves to a neighbour if the
+/// focused column was the one removed.
+priv fn Strip.take<W: Copy + Eq + Storable>(mut s: Strip<W>, index: u64) -> Column<W> {
+    let column = column_out(mut s.columns, index)
+    if s.focused > 0 && (index < s.focused || s.focused == s.columns.len()) { s.focused -= 1 }
+    s.reveal_focused()
+    column
+}
+
+/// Sized so that columns whose fractions add up to one fill the viewport exactly, gaps included.
+priv fn Strip.preset<W: Copy + Eq + Storable>(s: Strip<W>, fraction: Fraction) -> i32 {
+    let room = (s.viewport.width - s.gap).to_i64()
+    (room * fraction.numerator.to_i64() / fraction.denominator.to_i64()).to_i32() - s.gap
+}
+
+/// A tenth of the viewport, and all of it with a gap each side.
+priv fn Strip.limits<W: Copy + Eq + Storable>(s: Strip<W>) -> Limits {
+    Limits {
+        narrowest: std.num.max(s.viewport.width * s.options.min_width_percent / 100, 1),
+        widest: s.viewport.width - 2 * s.gap,
+    }
+}
+
+pub fn Strip.configure<W: Copy + Eq + Storable>(mut s: Strip<W>, viewport: Rect, gap: i32, move options: Options) {
+    s.viewport = viewport
+    s.gap = gap
+    s.options = move options
+    let limits = s.limits()
+    for column in mut s.columns { column.width.pixels = limits.clamp(column.width.pixels) }
+    s.reveal_focused()
+}
+
+/// How wide the column is drawn.
+priv fn Strip.span<W: Copy + Eq + Storable>(s: Strip<W>, column: Column<W>) -> i32 {
+    if column.width.full { s.limits().widest } else { column.width.pixels }
+}
+
+/// How wide the focused column is drawn, or `None` if the strip is empty.
+priv fn Strip.focused_span<W: Copy + Eq + Storable>(s: Strip<W>) -> Option<i32> {
+    if s.is_empty() { return .None }
+    .Some(s.span(s.columns[s.focused]))
+}
+
+/// Sets the focused column's width, so a full column stops being full. Returns `false` if nothing
+/// changed.
+priv fn Strip.rewidth<W: Copy + Eq + Storable>(mut s: Strip<W>, pixels: i32) -> bool {
+    let width = Width { pixels, full: false }
+    let changed = s.columns[s.focused].width != width
+    s.columns[s.focused].width = width
+    s.reveal_focused()
+    changed
+}
+
+/// Scrolls the least distance that puts the focused column, with a gap on both sides, inside the
+/// viewport.
+priv fn Strip.reveal_focused<W: Copy + Eq + Storable>(mut s: Strip<W>) {
+    let .Some(span) = s.focused_span() else {
+        s.scroll = 0
+        return
+    }
+    let before: i32 = 0
+    for i in 0..s.focused { before += s.span(s.columns[i]) + s.gap }
+    let after = before + span + 2 * s.gap
+    // A column wider than the viewport aligns to its left edge.
+    s.scroll = std.num.min(std.num.max(s.scroll, after - s.viewport.width), before)
+}
+
+/// `Vec.insert` with an index the caller has already kept in range.
+priv fn column_in<W: Copy + Eq + Storable>(mut columns: Vec<Column<W>>, index: u64, move column: Column<W>) {
+    columns.insert(index, move column) catch { NotFound { .. } => { assert false } }
+}
+
+/// `Vec.remove` with an index the caller has already kept in range.
+priv fn column_out<W: Copy + Eq + Storable>(mut columns: Vec<Column<W>>, index: u64) -> Column<W> {
+    let column = columns[index].clone()
+    columns.remove(index) ?? column
+}

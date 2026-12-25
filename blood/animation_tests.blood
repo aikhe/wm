@@ -1,0 +1,103 @@
+namespace wm.animation
+
+priv const RATE: f64 = 9.233 / 0.3
+priv const FRAME: f64 = 1.0 / 60.0
+
+priv fn card(x: i32) -> wm.layout.Rect { wm.layout.Rect { x, y: 0, width: 100, height: 200 } }
+
+priv fn slide(from: i32, to: i32) -> Slide<u32> { Slide { window: 1, from: card(from), to: card(to) } }
+
+priv fn position(motion: Motion<u32>, window: u32) -> Option<i32> {
+    for frame in motion.frames() {
+        if frame.window == window { return .Some(frame.rect.x) }
+    }
+    .None
+}
+
+test "a spring eases in and arrives within its duration without overshooting" {
+    let spring = Spring.at(0.0)
+    spring.aim(1000.0)
+    spring.step(RATE, FRAME)
+    // A gentle first frame, not a jump.
+    assert spring.position < 150.0
+    let previous = spring.position
+    for _ in 1..18 {
+        spring.step(RATE, FRAME)
+        assert spring.position >= previous && spring.position <= 1000.0
+        previous = spring.position
+    }
+    // There after 300ms.
+    assert previous > 998.0
+    for _ in 0..12 { spring.step(RATE, FRAME) }
+    assert spring.settled()
+    assert spring.value() == 1000
+}
+
+test "one slow frame lands where several fast ones do" {
+    let fast = Spring.at(0.0)
+    let slow = fast
+    fast.aim(500.0)
+    slow.aim(500.0)
+    for _ in 0..4 { fast.step(RATE, FRAME) }
+    slow.step(RATE, 4.0 * FRAME)
+    assert std.f64.abs(fast.position - slow.position) < 1e-6
+    assert std.f64.abs(fast.velocity - slow.velocity) < 1e-6
+}
+
+test "an interrupted move keeps its place and speed" {
+    let motion: Motion<u32> = Motion.new()
+    motion.retarget([slide(0, 1000)])
+    for _ in 0..4 { motion.step(RATE, FRAME) }
+    let turned = position(motion, 1) ?? -1
+    assert turned > 100 && turned < 900
+
+    // The new slide's beginning is ignored: the picture is already on its way.
+    motion.retarget([slide(1000, 0)])
+    assert position(motion, 1) == .Some(turned)
+    motion.step(RATE, FRAME)
+    // Still carrying its speed.
+    assert (position(motion, 1) ?? -1) > turned
+    for _ in 0..60 { motion.step(RATE, FRAME) }
+    assert motion.settled()
+    assert position(motion, 1) == .Some(0)
+}
+
+test "a picture left out finishes its move then goes" {
+    let motion: Motion<u32> = Motion.new()
+    motion.retarget([slide(0, 1000)])
+    motion.step(RATE, FRAME)
+    let other: Slide<u32> = Slide { window: 2, from: card(0), to: card(0) }
+    motion.retarget([other])
+    // Still on its way out, beneath the pictures of the scene.
+    assert motion.contains(1)
+    assert [frame.window for frame in motion.frames()] == [1, 2]
+    for _ in 0..60 { motion.step(RATE, FRAME) }
+    assert !motion.contains(1) && motion.contains(2)
+
+    // One at rest goes at once, and finishing drops any still moving.
+    motion.retarget([slide(0, 1000)])
+    assert !motion.contains(2)
+    motion.step(RATE, FRAME)
+    motion.retarget([other])
+    motion.finish()
+    assert motion.settled() && !motion.contains(1)
+}
+
+test "a disabled or instant effect has no rate" {
+    let on = Animations {}
+    assert std.f64.abs((on.rate(on.horizontal) ?? 0.0) - RATE) < 1e-9
+    assert on.rate(Transition { duration_ms: 0, ..on.overview }).is_none()
+    let off = Animations { enabled: false, ..on }
+    assert off.rate(off.workspaces).is_none()
+}
+
+test "a duration over two seconds is refused by name" {
+    let edge = Animations { overview: Transition { duration_ms: 2000 } }
+    edge.validate()?
+    let over = Animations { workspaces: Transition { duration_ms: 2001 } }
+    let message = try {
+        over.validate()?
+        ""
+    } catch { Invalid { message } => message }
+    assert message == "animations.workspaces.duration_ms must be 0 to 2000"
+}
