@@ -35,6 +35,29 @@ target\release\wm.exe config init   # creates %APPDATA%\wm\config.toml
 target\release\wm.exe               # Alt+Shift+E or Ctrl+C quits and restores windows
 ```
 
+### Blood version (experimental)
+
+[`blood/`](blood) is a port of `wm` and `wm-bar` to
+[Blood](https://github.com/anomalyco/blood). It uses the same config files,
+commands, and hotkeys. If it crashes, windows it had hidden stay hidden until
+`wm` starts again.
+
+Requires Blood 0.0.23, Clang, and the Visual Studio C++ Build Tools; see
+[Blood's Windows guide](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md).
+If Blood can't find Clang, set `BLOOD_CC` to the path of `clang.exe`.
+
+```powershell
+mkdir target\blood -Force
+cd blood
+blood build wm.main --release --opt z --lto full -o ..\target\blood\wm.exe
+blood build wm.panel.main --release --opt z --lto full -o ..\target\blood\wm-bar.exe
+cd ..
+target\blood\wm.exe config init
+target\blood\wm.exe
+```
+
+Run only one version at a time, and use `wm` and `wm-bar` from the same build.
+
 ## Keybindings
 
 Configurable in `config.toml` (supports multiple keys per action, e.g.
