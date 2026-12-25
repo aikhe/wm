@@ -226,7 +226,7 @@ pub fn Overview.close(
 /// Where the window's picture is on the desktop, seen from the view: the workspaces are stacked a screen
 /// apart, so the ones that aren't on screen lie above and below it.
 priv fn Overview.desktop(o: Overview, active: u64, placement: wm.layout.Placement<wm.window.Window>) -> wm.layout.Rect needs { wm.Win } {
-    let rect = placement.window.pose(placement.rect)
+    let rect = wm.window.pose(placement.window.bounds(), placement.rect)
     let below = placement.workspace.to_i32() - active.to_i32()
     wm.layout.Rect { y: rect.y + below * o.screen.height, ..rect }
 }

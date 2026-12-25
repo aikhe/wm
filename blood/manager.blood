@@ -8,10 +8,24 @@ priv struct Placed {
     rect: wm.layout.Rect
 }
 
+/// The windows on the desktop, from the top, and the real frames of those in the layout.
+priv struct Seen {
+    z_order: Vec<wm.window.Window> = []
+    frames: Vec<Placed> = []
+}
+
 @derive(Copy)
 priv struct Untiled {
     window: wm.window.Window
     snapshot: wm.window.Snapshot
+}
+
+/// A window's program and class, which it keeps for as long as it exists. Asking Windows for the program
+/// takes longer than all else a hotkey does.
+priv struct Kind {
+    window: wm.window.Window
+    exe: str
+    class: str
 }
 
 @derive(Copy)
@@ -44,6 +58,8 @@ pub struct Manager {
     /// Where each window sits when it isn't tiled: taken before we first move it and again whenever it
     /// stops floating, kept until it's destroyed.
     priv untiled: Vec<Untiled>
+    /// Of the windows in the layout, kept until they're destroyed.
+    priv kinds: Vec<Kind>
     /// The mode and width each kind of window was last given, which new ones open with.
     priv rules: wm.rules.Rules
     /// The order the overview stacks its pictures in, top first: the desktop's when it opened, with each
@@ -77,6 +93,7 @@ pub fn Manager.new(move config: wm.config.Config, viewport: wm.layout.Rect, setu
         layout,
         placed: [],
         untiled: [],
+        kinds: [],
         rules: wm.Platform.load_rules(),
         overview_order: [],
         overview_chosen: .None,
@@ -231,7 +248,15 @@ priv fn Manager.resume(mut m: Manager) needs { wm.Platform, std.sys.Stdio } {
             wm.Platform.set_topmost(window, true)
         }
     }
-    for window in live { if !m.layout.contains(window) { let _ = m.adopt(window) } }
+    // While paused, Windows may have given the handle of a window that closed to another.
+    m.kinds.clear()
+    for window in live {
+        if m.layout.contains(window) {
+            if wm.Platform.exe(window) is .Some(exe) { m.know(window, exe, wm.Platform.class(window)) }
+        } else {
+            let _ = m.adopt(window)
+        }
+    }
     m.placed.clear()
     m.apply()
     m.stack_floats_above_tiles()
@@ -265,27 +290,30 @@ pub fn Manager.perform(mut m: Manager, action: wm.bindings.Action) -> bool needs
     let active = m.layout.active_workspace().index
     let in_overview = wm.Platform.is_overview_open()
     let slides = action is .Focus(_) | .Move(_) | .Workspace(_) | .Send(_) && !in_overview && m.config.animations.enabled
-    let before = if slides { m.scene(true) } else { [] }
+    let seen = if slides { m.look() } else { Seen {} }
+    let before = if slides { m.scene(seen, true) } else { [] }
     // A window that changes size or mode does so at once, at rest. In the overview its card just moves.
     let reshapes = action is .CycleWidth | .Resize(_) | .ToggleFull | .Toggle(_) | .ScratchpadMark | .ScratchpadToggle | .LoadSetup(_)
     if reshapes && !in_overview { m.settle() }
 
-    let name = wm.text.unqualified("$action")
-    if action is .LoadSetup(index) {
-        name = if index < m.config.setups.len() { "Setup ${m.config.setups[index].name}" } else { "Setup ?" }
-    }
     if !m.act(action) {
-        if m.config.behavior.log_events && !(action is .Close) { wm.out.line("${wm.text.pad(name, 17)} nothing to do") }
+        if m.config.behavior.log_events && !(action is .Close) { wm.out.line("${wm.text.pad(m.name_of(action), 17)} nothing to do") }
         return false
     }
     if action is .CycleWidth | .Resize(_) | .ToggleFull { m.record_width() }
-    if slides { m.slide(before, passes(action, active)) }
+    if slides { m.slide(before, seen, passes(action, active)) }
     m.apply()
     if action is .ScratchpadToggle { m.stack_floats_above_tiles() }
     m.focus_layout()
-    m.log(name)
+    if m.config.behavior.log_events { m.log_always(m.name_of(action)) }
     if action is .Send(_) | .Move(.Up) | .Move(.Down) && m.layout.focused() is .Some(window) { m.record_workspace(window) }
     false
+}
+
+/// The action as the log has it.
+priv fn Manager.name_of(m: Manager, action: wm.bindings.Action) -> str {
+    let .LoadSetup(index) = action else { return wm.text.unqualified("$action") }
+    if index < m.config.setups.len() { "Setup ${m.config.setups[index].name}" } else { "Setup ?" }
 }
 
 /// The way workspaces pass when the action changes them, or `None` within one.
@@ -376,7 +404,7 @@ pub fn Manager.swipe(mut m: Manager, event: wm.swipe.Event) needs { wm.Platform,
     let viewport = m.layout.viewport()
     match event {
         .Start(_) => {
-            let base = m.scene(true)
+            let base = m.scene(m.look(), true)
             let slides = still(base)
             if !slides.is_empty() { wm.Platform.present(slides, viewport, .None, true) }
             m.swipe_base = .Some(move base)
@@ -437,8 +465,10 @@ pub fn Manager.handle(mut m: Manager, event: wm.events.Event) needs { wm.Platfor
     let focused = m.layout.focused()
     let active = m.layout.active_workspace().index
     let in_overview = wm.Platform.is_overview_open()
-    let slides = focusing && !in_overview && m.config.animations.enabled
-    let before = if slides { m.scene(true) } else { [] }
+    // Nothing slides when Windows reports the focus that wm itself just gave.
+    let slides = focusing && !in_overview && m.config.animations.enabled && !(focused is .Some(window) && event == .Focused(window))
+    let seen = if slides { m.look() } else { Seen {} }
+    let before = if slides { m.scene(seen, true) } else { [] }
     if !m.follow(event, in_overview) { return }
 
     // A window that opens, closes or is dropped somewhere takes its place at once, so the others stop
@@ -450,7 +480,9 @@ pub fn Manager.handle(mut m: Manager, event: wm.events.Event) needs { wm.Platfor
         if m.layout.active_workspace().index != active {
             m.settle()
         } else if m.layout.focused() != focused {
-            m.slide(before, .None)
+            // Following it may have changed the order.
+            seen.z_order = wm.Platform.visible_windows()
+            m.slide(before, seen, .None)
         }
     }
     m.apply()
@@ -503,6 +535,7 @@ priv fn Manager.follow(mut m: Manager, event: wm.events.Event, in_overview: bool
         }
         .Destroyed(window) => {
             m.untiled.retain { known => known.window != window }
+            m.kinds.retain { known => known.window != window }
             m.remove_from_layout(window)
         }
         // Windows reports each window it passes through on the way to the one that ends up focused; only that
@@ -555,16 +588,32 @@ pub fn Manager.log_always(m: Manager, event: str) needs { wm.Platform, std.sys.S
         .Some(width) => if width.full { "$mode full" } else { "$mode ${width.pixels}px" }
         .None => mode
     }
-    let exe = wm.Platform.exe(window) ?? "?"
+    let exe = m.exe(window) ?? "?"
     wm.out.line("$start ${wm.text.pad(state, 13)} $exe  ${wm.text.first(wm.Platform.title(window), 48)}")
 }
 
+priv fn Manager.know(mut m: Manager, window: wm.window.Window, exe: str, class: str) {
+    m.kinds.retain { known => known.window != window }
+    if !exe.is_empty() { m.kinds.push(Kind { window, exe: exe.clone(), class: class.clone() }) }
+}
+
+/// The file name of the window's program, or `None` if it can't be opened.
+priv fn Manager.exe(m: Manager, window: wm.window.Window) -> Option<str> needs { wm.Platform } {
+    for known in m.kinds { if known.window == window { return .Some(known.exe.clone()) } }
+    wm.Platform.exe(window)
+}
+
+priv fn Manager.class(m: Manager, window: wm.window.Window) -> str needs { wm.Platform } {
+    for known in m.kinds { if known.window == window { return known.class.clone() } }
+    wm.Platform.class(window)
+}
+
 priv fn Manager.rule_get(m: Manager, window: wm.window.Window, opening: wm.layout.Mode) -> wm.rules.Rule needs { wm.Platform } {
-    m.rules.get_by(wm.Platform.exe(window), wm.Platform.class(window), opening)
+    m.rules.get_by(m.exe(window), m.class(window), opening)
 }
 
 priv fn Manager.rule_set(mut m: Manager, window: wm.window.Window, rule: wm.rules.Rule, opening: wm.layout.Mode) needs { wm.Platform } {
-    m.rules.set_by(wm.Platform.exe(window), wm.Platform.class(window), rule, opening)
+    m.rules.set_by(m.exe(window), m.class(window), rule, opening)
 }
 
 /// Makes the focused column's width the one new windows of its kind open at.
@@ -678,6 +727,7 @@ priv fn Manager.changed_mode(mut m: Manager, window: wm.window.Window, before: w
 priv fn Manager.adopt(mut m: Manager, window: wm.window.Window) -> bool needs { wm.Platform } {
     let exe = wm.Platform.exe(window) ?? ""
     let class = wm.Platform.class(window)
+    m.know(window, exe, class)
     let title = wm.Platform.title(window)
     let opening = m.opening_mode(window)
     let learned = m.rule_get(window, opening)
@@ -806,7 +856,7 @@ priv fn Manager.load_setup(mut m: Manager, index: u64) -> bool needs { wm.Platfo
     for i in 0..apps.len() {
         for window in open {
             if claimed.contains(.Some(window)) { continue }
-            if apps[i].matches(wm.Platform.exe(window) ?? "", wm.Platform.class(window), wm.Platform.title(window)) {
+            if apps[i].matches(m.exe(window) ?? "", m.class(window), wm.Platform.title(window)) {
                 claimed[i] = .Some(window)
                 break
             }
@@ -858,7 +908,7 @@ priv fn Manager.save_setup(mut m: Manager, index: u64) needs { wm.Platform, std.
         let .Some(path) = wm.Platform.exe_path(window) else { continue }
         let app = wm.setups.App {
             exe: wm.files.name_of(path),
-            class: .Some(wm.Platform.class(window)),
+            class: .Some(m.class(window)),
             mode: .Some(wm.setups.RuleMode.of(mode)),
         }
         if !(mode is .Sticky | .OnTop) {
@@ -891,6 +941,7 @@ priv fn Manager.restore(mut m: Manager, open: Vec<wm.window.Window>) -> Vec<wm.w
         let window = entry.window
         let .Some(exe) = wm.Platform.exe(window) else { continue }
         let class = wm.Platform.class(window)
+        m.know(window, exe, class)
         if !open.contains(window) || !entry.matches(window, exe, class) { continue }
         // A rule made since may have it ignored.
         let opening = m.opening_mode(window)
@@ -931,7 +982,7 @@ priv fn Manager.session(m: Manager) -> Vec<wm.session.Entry> needs { wm.Platform
     for placement in m.layout.placements() {
         let window = placement.window
         let .Some(mode) = m.layout.mode(window) else { continue }
-        let .Some(exe) = wm.Platform.exe(window) else { continue }
+        let .Some(exe) = m.exe(window) else { continue }
         entries.push(wm.session.Entry {
             window,
             mode,
@@ -940,7 +991,7 @@ priv fn Manager.session(m: Manager) -> Vec<wm.session.Entry> needs { wm.Platform
             // workspace for it.
             workspace: m.layout.workspace_of(window) ?? 0,
             exe,
-            class: wm.Platform.class(window),
+            class: m.class(window),
             width: m.layout.width(window),
         })
     }
@@ -967,7 +1018,7 @@ priv fn Manager.is_kind_open(m: Manager, window: wm.window.Window, exe: str, cla
     let kind = Option.Some(exe.clone())
     for placement in m.layout.placements() {
         let other = placement.window
-        if other != window && wm.Platform.class(other) == class && wm.Platform.exe(other) == kind { return true }
+        if other != window && m.class(other) == class && m.exe(other) == kind { return true }
     }
     false
 }
@@ -1134,19 +1185,30 @@ priv fn Manager.stacked(m: Manager, raised: Option<wm.window.Window>, z_order: V
     placements
 }
 
-/// With `shown`, the windows on screen are where they really are right now, which is where their pictures must
-/// first appear.
-priv fn Manager.scene(m: Manager, shown: bool) -> Vec<wm.stage.SceneWindow<wm.window.Window>> needs { wm.Platform } {
+/// Measures the desktop, once for all of an action's pictures.
+priv fn Manager.look(m: Manager) -> Seen needs { wm.Platform } {
+    Seen {
+        z_order: wm.Platform.visible_windows(),
+        frames: [Placed { window: item.window, rect: wm.Platform.bounds(item.window) } for item in m.layout.placements()],
+    }
+}
+
+/// With `shown`, the windows on screen are where they were `seen`, which is where their pictures must first
+/// appear.
+priv fn Manager.scene(m: Manager, seen: Seen, shown: bool) -> Vec<wm.stage.SceneWindow<wm.window.Window>> needs { wm.Platform } {
     let active = m.layout.active_workspace().index
     let viewport = m.layout.viewport()
     let scene: Vec<wm.stage.SceneWindow<wm.window.Window>> = []
-    for item in m.stacked(m.layout.focused(), wm.Platform.visible_windows()) {
-        let real = if shown && item.visible { wm.Platform.bounds(item.window) } else { wm.layout.Rect {} }
+    for item in m.stacked(m.layout.focused(), seen.z_order) {
+        let real = match seen.frames.find_index({ frame => frame.window == item.window }) {
+            .Some(index) => seen.frames[index].rect
+            .None => wm.Platform.bounds(item.window)
+        }
         // Not one that's minimized, or still on its way back from off stage.
-        let usable = real.width > 0 && real.height > 0 && !is_off_stage(real, viewport)
+        let usable = shown && item.visible && real.width > 0 && real.height > 0 && !is_off_stage(real, viewport)
         scene.push(wm.stage.SceneWindow {
             window: item.window,
-            rect: if usable { real } else { wm.Platform.pose(item.window, item.rect) },
+            rect: if usable { real } else { wm.window.pose(real, item.rect) },
             visible: item.visible,
             active: item.workspace == active,
         })
@@ -1154,7 +1216,7 @@ priv fn Manager.scene(m: Manager, shown: bool) -> Vec<wm.stage.SceneWindow<wm.wi
     scene
 }
 
-priv fn Manager.slide(mut m: Manager, before: Vec<wm.stage.SceneWindow<wm.window.Window>>, vertical: Option<wm.layout.Direction>) needs { wm.Platform } {
+priv fn Manager.slide(mut m: Manager, before: Vec<wm.stage.SceneWindow<wm.window.Window>>, seen: Seen, vertical: Option<wm.layout.Direction>) needs { wm.Platform } {
     let animations = m.config.animations
     let effect = if vertical.is_some() { animations.workspaces } else { animations.horizontal }
     let rate = animations.rate(effect)
@@ -1163,7 +1225,7 @@ priv fn Manager.slide(mut m: Manager, before: Vec<wm.stage.SceneWindow<wm.window
         return
     }
     let viewport = m.layout.viewport()
-    let slides = wm.stage.slides(before, m.scene(false), vertical, viewport)
+    let slides = wm.stage.slides(before, m.scene(seen, false), vertical, viewport)
     // Focus can change without anything having to move.
     let moves = slides.find_index({ slide => slide.from != slide.to }).is_some()
     if moves || wm.Platform.is_presenting() { wm.Platform.present(slides, viewport, rate, false) }

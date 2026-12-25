@@ -14,7 +14,6 @@ pub service Platform {
     fn class(window: wm.window.Window) -> str;
     fn title(window: wm.window.Window) -> str;
     fn bounds(window: wm.window.Window) -> wm.layout.Rect;
-    fn pose(window: wm.window.Window, slot: Option<wm.layout.Rect>) -> wm.layout.Rect;
     fn topmost(window: wm.window.Window) -> bool;
     fn cloaked(window: wm.window.Window) -> bool;
     /// Whether it was wm that cloaked it.
@@ -140,7 +139,6 @@ pub layer Platform.Live(
     fn class(window: wm.window.Window) -> str { window.class() }
     fn title(window: wm.window.Window) -> str { window.title() }
     fn bounds(window: wm.window.Window) -> wm.layout.Rect { window.bounds() }
-    fn pose(window: wm.window.Window, slot: Option<wm.layout.Rect>) -> wm.layout.Rect { window.pose(slot) }
     fn topmost(window: wm.window.Window) -> bool { window.topmost() }
     fn cloaked(window: wm.window.Window) -> bool { window.cloaked() }
     fn is_marked_cloaked(window: wm.window.Window) -> bool { wm.cloak.is_cloaked(window) }

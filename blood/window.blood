@@ -204,10 +204,9 @@ pub fn Window.restore(w: Window, saved: Snapshot) needs { wm.Win } {
 /// Where the window's visible frame is on screen, or an empty rectangle if it can't be measured.
 pub fn Window.bounds(w: Window) -> wm.layout.Rect needs { wm.Win } { (w.frame() ?? wm.win.Bounds {}).rect() }
 
-/// Where the window's picture belongs on the desktop: in the layout's `slot` at the size the window
-/// really is, so that it's never scaled. A floating window has no slot, and is wherever it is.
-pub fn Window.pose(w: Window, slot: Option<wm.layout.Rect>) -> wm.layout.Rect needs { wm.Win } {
-    let actual = w.bounds()
+/// Where the picture of a window whose frame is `actual` belongs on the desktop: in the layout's `slot` at
+/// the size the window really is, so that it's never scaled. A floating window has no slot, and is wherever it is.
+pub fn pose(actual: wm.layout.Rect, slot: Option<wm.layout.Rect>) -> wm.layout.Rect {
     let .Some(place) = slot else { return actual }
     if actual.width > 0 && actual.height > 0 {
         wm.layout.Rect { width: actual.width, height: actual.height, ..place }

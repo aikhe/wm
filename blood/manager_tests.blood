@@ -110,9 +110,6 @@ priv layer Platform.Fake(desk: view std.sync.Mutex<FakeDesktop>): wm.Platform ne
     fn bounds(window: wm.window.Window) -> wm.layout.Rect {
         desk.with { mut d => if d.at(window) is .Some(i) { d.windows[i].bounds } else { wm.layout.Rect {} } }
     }
-    fn pose(window: wm.window.Window, slot: Option<wm.layout.Rect>) -> wm.layout.Rect {
-        slot ?? desk.with({ mut d => if d.at(window) is .Some(i) { d.windows[i].bounds } else { wm.layout.Rect {} } })
-    }
     fn topmost(window: wm.window.Window) -> bool { desk.with { mut d => if d.at(window) is .Some(i) { d.windows[i].topmost } else { false } } }
     fn cloaked(window: wm.window.Window) -> bool { desk.with { mut d => if d.at(window) is .Some(i) { d.windows[i].cloaked } else { false } } }
     fn is_marked_cloaked(window: wm.window.Window) -> bool {
