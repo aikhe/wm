@@ -1,0 +1,192 @@
+/// Spring motion for the pictures of windows. Presentation only: layout and keyboard focus never
+/// wait for a frame.
+namespace wm.animation
+
+@derive(Copy, Eq, Show)
+pub struct Animations {
+    pub enabled: bool = true
+    pub horizontal: Transition = Transition {}
+    pub workspaces: Transition = Transition {}
+    pub overview: Transition = Transition {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct Transition {
+    pub enabled: bool = true
+    pub duration_ms: u32 = 300
+}
+
+pub fn Animations.validate(a: Animations) fails { wm.Invalid } {
+    for (name, transition) in [
+        ("horizontal", a.horizontal),
+        ("workspaces", a.workspaces),
+        ("overview", a.overview),
+    ] {
+        if transition.duration_ms > 2000 {
+            fail wm.Invalid { message: "animations.$name.duration_ms must be 0 to 2000" }
+        }
+    }
+}
+
+/// How fast the effect's springs close in, or `None` when it's off.
+pub fn Animations.rate(a: Animations, transition: Transition) -> Option<f64> {
+    if !a.enabled || !transition.enabled || transition.duration_ms == 0 { return .None }
+    .Some(SETTLE / (transition.duration_ms.to_f64() / 1000.0))
+}
+
+/// A spring from rest is within a thousandth of its target once its rate times the seconds elapsed
+/// reaches this. It turns a duration into a rate.
+priv const SETTLE: f64 = 9.233
+
+/// Slower than this, in units a second, a spring that has arrived stops.
+priv const REST_SPEED: f64 = 30.0
+
+/// A critically damped spring, as niri uses: it eases in and out without overshooting from rest,
+/// and keeps its speed when its target changes, so an interrupted move bends toward the new place
+/// instead of restarting.
+@derive(Copy)
+pub struct Spring {
+    priv position: f64
+    priv velocity: f64
+    priv target: f64
+}
+
+pub fn Spring.at(position: f64) -> Spring {
+    Spring { position, velocity: 0.0, target: position }
+}
+
+pub fn Spring.aim(mut s: Spring, target: f64) { s.target = target }
+
+/// Advances by `seconds`. The step is exact, so one slow frame lands where several fast ones would
+/// have.
+pub fn Spring.step(mut s: Spring, rate: f64, seconds: f64) {
+    let offset = s.position - s.target
+    let pull = s.velocity + rate * offset
+    let decay = std.f64.exp(-rate * seconds)
+    let travelled = offset + pull * seconds
+    s.position = s.target + travelled * decay
+    s.velocity = (pull - rate * travelled) * decay
+    if std.f64.abs(s.position - s.target) < 0.5 && std.f64.abs(s.velocity) < REST_SPEED { s.finish() }
+}
+
+pub fn Spring.finish(mut s: Spring) {
+    s.position = s.target
+    s.velocity = 0.0
+}
+
+pub fn Spring.settled(s: Spring) -> bool { s.position == s.target && s.velocity == 0.0 }
+
+pub fn Spring.value(s: Spring) -> i32 { std.f64.round(s.position).to_i32() }
+
+/// One window's picture: where it is shown first, and where it's heading.
+@derive(Copy, Eq, Show)
+pub struct Slide<W> {
+    pub window: W
+    pub from: wm.layout.Rect
+    pub to: wm.layout.Rect
+}
+
+/// Where a window's picture is now, in whole pixels.
+@derive(Copy, Eq, Show)
+pub struct Frame<W> {
+    pub window: W
+    pub rect: wm.layout.Rect
+}
+
+@derive(Copy)
+priv struct Track<W> {
+    window: W
+    /// The rectangle's x, y, width and height.
+    edges: [Spring; 4]
+    /// No longer part of the scene: it finishes its move, then goes.
+    leaving: bool
+}
+
+priv fn Track.settled<W: Copy + Eq + Storable>(t: Track<W>) -> bool {
+    for edge in t.edges { if !edge.settled() { return false } }
+    true
+}
+
+priv fn edges(rect: wm.layout.Rect) -> [f64; 4] {
+    [rect.x.to_f64(), rect.y.to_f64(), rect.width.to_f64(), rect.height.to_f64()]
+}
+
+/// The pictures in motion, bottom-most first.
+pub struct Motion<W> { priv tracks: Vec<Track<W>> }
+
+pub fn Motion.new<W: Copy + Eq + Storable>() -> Motion<W> { Motion { tracks: [] } }
+
+/// Sends every picture toward its slide's end. One already moving carries on from where it is, and
+/// a new one starts at its slide's beginning. Pictures the slides leave out finish the move they
+/// were making.
+pub fn Motion.retarget<W: Copy + Eq + Storable>(mut m: Motion<W>, slides: Vec<Slide<W>>) {
+    let tracks = std.mem.take(mut m.tracks)
+    let aimed: Vec<Track<W>> = Vec.with_capacity(slides.len())
+    for slide in slides {
+        let from = edges(slide.from)
+        let track = Track {
+            window: slide.window.clone(),
+            edges: [Spring.at(from[0]), Spring.at(from[1]), Spring.at(from[2]), Spring.at(from[3])],
+            leaving: false,
+        }
+        if tracks.find_index({ known => known.window == slide.window }) is .Some(index) {
+            track = tracks.remove(index) ?? track
+        }
+        let to = edges(slide.to)
+        for i in 0..4 { track.edges[i].aim(to[i]) }
+        track.leaving = false
+        aimed.push(track)
+    }
+    tracks.retain { track => !track.settled() }
+    for track in mut tracks { track.leaving = true }
+    tracks.append_move(move aimed)
+    m.tracks = move tracks
+}
+
+pub fn Motion.step<W: Copy + Eq + Storable>(mut m: Motion<W>, rate: f64, seconds: f64) {
+    for track in mut m.tracks {
+        for edge in mut track.edges { edge.step(rate, seconds) }
+    }
+    m.tracks.retain { track => !(track.leaving && track.settled()) }
+}
+
+/// Puts every picture where it was heading.
+pub fn Motion.finish<W: Copy + Eq + Storable>(mut m: Motion<W>) {
+    m.tracks.retain { track => !track.leaving }
+    for track in mut m.tracks {
+        for edge in mut track.edges { edge.finish() }
+    }
+}
+
+pub fn Motion.settled<W: Copy + Eq + Storable>(m: Motion<W>) -> bool {
+    for track in m.tracks { if !track.settled() { return false } }
+    true
+}
+
+pub fn Motion.is_empty<W: Copy + Eq + Storable>(m: Motion<W>) -> bool { m.tracks.is_empty() }
+
+pub fn Motion.contains<W: Copy + Eq + Storable>(m: Motion<W>, window: W) -> bool {
+    m.tracks.find_index({ track => track.window == window }).is_some()
+}
+
+pub fn Motion.remove<W: Copy + Eq + Storable>(mut m: Motion<W>, window: W) {
+    m.tracks.retain { track => track.window != window }
+}
+
+pub fn Motion.clear<W: Copy + Eq + Storable>(mut m: Motion<W>) { m.tracks.clear() }
+
+pub fn Motion.frames<W: Copy + Eq + Storable>(m: Motion<W>) -> Vec<Frame<W>> {
+    let frames: Vec<Frame<W>> = Vec.with_capacity(m.tracks.len())
+    for track in m.tracks {
+        frames.push(Frame {
+            window: track.window.clone(),
+            rect: wm.layout.Rect {
+                x: track.edges[0].value(),
+                y: track.edges[1].value(),
+                width: track.edges[2].value(),
+                height: track.edges[3].value(),
+            },
+        })
+    }
+    frames
+}

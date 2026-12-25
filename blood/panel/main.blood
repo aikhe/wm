@@ -1,0 +1,60 @@
+namespace wm.panel
+
+priv const HELP: str = "wm-bar [--config PATH]   Run the separate native bar.
+wm-bar fonts              List installed scalable font families.
+wm-bar config init        Create the commented defaults without overwriting.
+wm-bar config check       Validate without showing a bar.
+wm-bar config path        Print the config path.
+wm-bar config defaults    Print all defaults.
+Save the config to reload. All commands accept --config PATH.
+Set wm's [layout] reserved_top to the bar's height (28 by default)."
+
+/// With no arguments, shows the bar.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { wm.Win, std.Unsafe } {
+        try {
+            execute()?
+            0
+        } catch {
+            wm.Invalid { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            }
+        }
+    }
+}
+
+priv fn execute() needs { wm.Win, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { wm.Invalid } {
+    let given = wm.cli.Arguments.read()?
+    if given.wants_help() {
+        wm.out.line(HELP)
+        return
+    }
+    let wm.cli.Arguments { words, config } = move given
+    if words == ["config", "defaults"] {
+        std.sys.Stdio.write_out(wm.panel.config.DEFAULT_CONFIG) catch { std.sys.IoError { .. } => {} }
+        return
+    }
+    if words == ["fonts"] {
+        for family in wm.panel.fonts.installed() { wm.out.line(family) }
+        return
+    }
+    let path = wm.cli.absolute(if config is .Some(chosen) { chosen.clone() } else { wm.panel.config.default_path()? })?
+    if words.is_empty() {
+        wm.cli.check_pixels_are_real()?
+        let _ = wm.files.create(path, wm.panel.config.DEFAULT_CONFIG)?
+        wm.panel.run.show(path, wm.config.read(path)?)?
+    } else if words == ["config", "path"] {
+        wm.out.line(path)
+    } else if words == ["config", "init"] {
+        let created = wm.files.create(path, wm.panel.config.DEFAULT_CONFIG)?
+        wm.out.line(if created { "Created $path" } else { "Already exists: $path" })
+    } else if words == ["config", "check"] {
+        let _ = wm.panel.run.parse(path, wm.config.read(path)?)?
+        wm.out.line("Valid: $path")
+    } else if words[0] == "config" {
+        fail wm.Invalid { message: "use wm-bar config init|check|path|defaults [--config PATH]" }
+    } else {
+        fail wm.Invalid { message: "use wm-bar --help for commands" }
+    }
+}

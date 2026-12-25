@@ -1,0 +1,131 @@
+/// Where windows go. State maps to rectangles and nothing here calls Win32.
+namespace wm.layout
+
+/// A rectangle in physical screen pixels.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: i32 = 0
+    pub height: i32 = 0
+}
+
+/// The rectangle with `margin` taken off every side.
+pub fn Rect.inset(r: Rect, margin: i32) -> Rect {
+    Rect {
+        x: r.x + margin,
+        y: r.y + margin,
+        width: r.width - 2 * margin,
+        height: r.height - 2 * margin,
+    }
+}
+
+pub fn Rect.contains(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+}
+
+/// Left and right act on columns, up and down on workspaces.
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    Left
+    Right
+    Up
+    Down
+}
+
+/// How a window is kept.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// A column in a strip.
+    Tiled
+    /// Left wherever it is, above the strip of one workspace.
+    Floating
+    /// Floating on every workspace.
+    Sticky
+    /// Sticky, and above every other window.
+    OnTop
+}
+
+/// The mode a window in this one goes to when the key for `target` is pressed. A tiled window goes
+/// into the target. The floating key tiles any other window, and the rest turn themselves back
+/// off, which leaves the window floating.
+pub fn Mode.toggled(mode: Mode, target: Mode) -> Mode {
+    if mode is .Tiled { return target }
+    if target is .Floating { return .Tiled }
+    if mode == target { .Floating } else { target }
+}
+
+/// Where a window goes, and whether it should be drawn there.
+@derive(Copy, Eq, Show)
+pub struct Placement<W> {
+    pub window: W
+    /// The workspace it belongs to, counted from zero at the top. A window that shows on every
+    /// workspace reports the one on screen.
+    pub workspace: u64
+    /// `None` for a floating window, which stays wherever it was put.
+    pub rect: Option<Rect>
+    pub visible: bool
+}
+
+/// One place along a row of columns or a stack of workspaces.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Back
+    Forward
+}
+
+/// The index one step away from `index` among `count` items, wrapping round at the ends. `None`
+/// when there is nowhere else to go.
+pub fn Step.from(step: Step, index: u64, count: u64, wrap: bool) -> Option<u64> {
+    if !wrap {
+        return match step {
+            .Back => if index > 0 { .Some(index - 1) } else { .None }
+            .Forward => if index + 1 < count { .Some(index + 1) } else { .None }
+        }
+    }
+    if count <= 1 { return .None }
+    let distance = match step {
+        .Back => count - 1
+        .Forward => 1
+    }
+    .Some((index + distance) % count)
+}
+
+/// A column width as a fraction of the viewport.
+@derive(Copy, Eq, Show)
+pub struct Fraction {
+    pub numerator: i32
+    pub denominator: i32
+}
+
+/// The widths a column cycles through, narrowest first.
+@derive(Eq, Show)
+pub struct Options {
+    pub widths: Vec<Fraction>
+    pub default_width: Fraction
+    pub min_width_percent: i32
+    pub wrap_focus: bool
+    pub wrap_move: bool
+}
+
+pub fn Options.default() -> Options {
+    Options {
+        widths: [
+            Fraction { numerator: 1, denominator: 3 },
+            Fraction { numerator: 1, denominator: 2 },
+            Fraction { numerator: 2, denominator: 3 },
+        ],
+        default_width: Fraction { numerator: 1, denominator: 2 },
+        min_width_percent: 10,
+        wrap_focus: true,
+        wrap_move: true,
+    }
+}
+
+/// How wide a column is.
+@derive(Copy, Eq, Show)
+pub struct Width {
+    pub pixels: i32
+    /// Fills the viewport for now, whatever `pixels` says, and returns to it.
+    pub full: bool
+}

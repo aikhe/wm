@@ -1,0 +1,121 @@
+namespace wm.bar
+
+test "anomalies wrap round and keep their counts" {
+    provide { wm.Win, std.Unsafe } {
+        let Some(shared) = Shared.open(4_000_000_001, true) else { assert false; return }
+        defer shared.close()
+        shared.set_started(123456)
+        let _ = shared.publish(Snapshot {
+            active: 1, workspaces: 3, paused: true, tiled: 4, floating: 1, scratchpad: 2, scratchpad_shown: true, mode: 5,
+        })
+        let Some(reading) = shared.read() else { assert false; return }
+        assert reading.state.paused && reading.state.scratchpad_shown && !reading.state.overview
+        assert reading.state.tiled == 4 && reading.state.floating == 1
+        assert reading.state.scratchpad == 2 && reading.state.mode == 5
+
+        for i in 0..DIAG_CAPACITY + 5 {
+            shared.record(if i % 2 == 0 { .PlaceFailed } else { .StaleEvent }, 0x1000 + i, i.to_u32(), i * 10)
+        }
+        let Some(diagnostics) = shared.read_diagnostics() else { assert false; return }
+        assert diagnostics.started_unix_ms == 123456
+        assert diagnostics.total == DIAG_CAPACITY + 5
+        assert diagnostics.recent.len() == DIAG_CAPACITY
+        assert diagnostics.recent[0].sequence == 6
+        assert diagnostics.recent[DIAG_CAPACITY - 1].sequence == DIAG_CAPACITY + 5
+        assert diagnostics.counts[Diag.PlaceFailed.number()] + diagnostics.counts[Diag.StaleEvent.number()] == diagnostics.total
+    }
+}
+
+test "a snapshot being written isn't read and waiting for it ends" {
+    provide { wm.Win, std.Unsafe } {
+        let Some(shared) = Shared.open(4_000_000_002, true) else { assert false; return }
+        defer shared.close()
+        assert shared.read() == .None
+        let revision = shared.publish(Snapshot { workspaces: 2 })
+        assert shared.read() == .Some(Reading { revision, state: Snapshot { workspaces: 2 } })
+        Shared.store(shared, AT_SEQUENCE, revision + 1)
+        assert shared.read() == .None
+    }
+}
+
+priv fn drain(bar: wm.window.Window, update: u32) -> u64 needs { wm.Win } {
+    let count: u64 = 0
+    let message = wm.win.Message {}
+    while wm.Win.peek_message(mut message, bar.handle, update, update, 1) != 0 { count += 1 }
+    count
+}
+
+test "stale commands are refused and a stalled bar gets one notification" {
+    provide { wm.Win, std.Unsafe, std.sys.Clock.Live } {
+        let host = Host.create("wm.bar.test.host")?
+        defer host.close()
+        host.publish(Snapshot { workspaces: 3 })
+        let Some(reader) = Shared.open(wm.Win.process_id(), false) else { assert false; return }
+        let Some(reading) = reader.read() else { assert false; return }
+        reader.close()
+        assert reading.state.workspaces == 3 && reading.revision == host.revision
+
+        let command = wm.win.Message { hwnd: host.window.handle, message: COMMAND, wparam: 3, lparam: reading.revision.to_i64() }
+        assert host.handle(command) == .Some(.Workspace(2))
+        host.publish(Snapshot { workspaces: 2 })
+        // Workspaces may have shifted since.
+        assert host.handle(command) == .None
+        // Out of range now.
+        command.lparam = host.revision.to_i64()
+        assert host.handle(command) == .None
+        command.wparam = 0
+        assert host.handle(command) == .Some(.Overview)
+        command.wparam = 31
+        command.lparam = -1
+        assert host.handle(command) == .Some(.Agent(31))
+
+        wm.win.register(BAR_CLASS, wm.win.Class { procedure: wm.Win.inert().raw() })?
+        let bar = wm.win.create(BAR_CLASS, "fixture", 0, wm.layout.Rect { width: 1, height: 1 }, 0)?
+        let _ = host.handle(wm.win.Message { hwnd: host.window.handle, message: ATTACH, wparam: bar.handle })
+        for n in 1..100 { host.publish(Snapshot { focused: n }) }
+        assert drain(bar, host.message) == 1
+        let ack = wm.win.Message { hwnd: host.window.handle, message: ACK, wparam: bar.handle, lparam: reading.revision.to_i64() }
+        let _ = host.handle(ack)
+        assert drain(bar, host.message) == 1
+        ack.lparam = host.revision.to_i64()
+        let _ = host.handle(ack)
+        assert drain(bar, host.message) == 0
+        let _ = wm.Win.destroy_window(bar.handle)
+    }
+}
+
+test "the bar's side reads, acknowledges and asks" {
+    provide { wm.Win, std.Unsafe, std.sys.Clock.Live } {
+        let host = Host.create("wm.bar.test.client")?
+        defer host.close()
+        wm.win.register(BAR_CLASS, wm.win.Class { procedure: wm.Win.inert().raw() })?
+        let bar = wm.win.create(BAR_CLASS, "fixture", 0, wm.layout.Rect { width: 1, height: 1 }, 0)?
+        // Only the real wm's window will do.
+        let refused = try {
+            let _ = Client.connect(host.window, bar)?
+            false
+        } catch { wm.Invalid { message } => message == "wm is not running" }
+        assert refused
+
+        host.publish(Snapshot { workspaces: 3 })
+        let Some(shared) = Shared.open(wm.Win.process_id(), false) else { assert false; return }
+        let client = Client { host: host.window, shared }
+        defer client.close()
+        let Some(reading) = client.read() else { assert false; return }
+        assert reading == Reading { revision: host.revision, state: Snapshot { workspaces: 3 } }
+
+        client.command(.Workspace(2), reading.revision)
+        client.command(.Overview, reading.revision)
+        client.command(.Agent(1), reading.revision)
+        client.acknowledge(bar, reading.revision)
+        let asked: Vec<Command> = []
+        let count: u64 = 0
+        let message = wm.win.Message {}
+        while wm.Win.peek_message(mut message, host.window.handle, 0, 0, 1) != 0 {
+            count += 1
+            if host.handle(message) is .Some(command) { asked.push(command) }
+        }
+        assert asked == [Command.Workspace(2), Command.Overview] && count == 3
+        let _ = wm.Win.destroy_window(bar.handle)
+    }
+}

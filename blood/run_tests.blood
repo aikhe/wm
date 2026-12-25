@@ -1,0 +1,21 @@
+namespace wm.run
+
+test "the overview uses rebound keys and keeps navigation and exit available" {
+    let config = wm.config.Config.parse_with("[hotkeys]\nfocus_left='Alt+U'\noverview='Alt+P'", "")?
+    let (bindings, options) = (config.bindings.clone(), config.overview.clone())
+    let (h, p, e, u): (u32, u32, u32, u32) = (72, 80, 69, 85)
+    assert overview_action(u, 0, bindings, options) == .Some(.Focus(.Left))
+    assert overview_action(h, 0, bindings, options) == .None
+    assert overview_action(p, 0, bindings, options) == .Some(.Overview)
+    assert overview_action(0x25, 4, bindings, options) == .Some(.Move(.Left))
+    assert overview_action(13, 0, bindings, options) == .Some(.Overview)
+    assert overview_action(27, 0, bindings, options) == .Some(.Overview)
+    // Quitting needs the full shortcut.
+    assert overview_action(e, 4, bindings, options) == .None
+}
+
+test "clicks left of and above the main screen keep their sign" {
+    assert wm.win.signed_word(0xffff_fff6) == -10
+    assert wm.win.signed_word(0xffff_fff6 >> 16) == -1
+    assert wm.win.signed_word(0x0064_00c8 >> 16) == 100
+}

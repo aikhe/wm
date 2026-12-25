@@ -1,0 +1,20 @@
+namespace wm.text
+
+test "trimming takes any white space from the ends only" {
+    assert trim("  Alt + H\t\r\n") == "Alt + H"
+    assert trim("\u{a0}\u{2003}é x\u{3000}\u{85}") == "é x"
+    assert trim("\u{200b}a") == "\u{200b}a"
+    assert trim(" \u{a0} ") == "" && trim("") == ""
+}
+
+test "lines end at each newline" {
+    assert lines("a\r\nb\n\nc\r") == ["a", "b", "", "c\r"]
+    assert lines("a\n") == ["a"]
+    assert lines("").is_empty()
+}
+test "actions are logged without the names of their types" {
+    assert unqualified("${wm.bindings.Action.Focus(.Left)}") == "Focus(Left)"
+    assert unqualified("${wm.bindings.Action.Resize(-1)}") == "Resize(-1)"
+    assert unqualified("${wm.bindings.Action.TogglePause}") == "TogglePause"
+    assert unqualified("${wm.window.Skip.NoActivate}") == "NoActivate"
+}

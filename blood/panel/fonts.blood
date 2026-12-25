@@ -1,0 +1,100 @@
+/// The fonts the bar draws with.
+namespace wm.panel.fonts
+
+pub struct Fonts {
+    pub text: u64
+    pub icons: u64
+    pub workspace: u64
+}
+
+pub fn Fonts.new(theme: wm.panel.config.Theme) -> Fonts needs { wm.Win, std.sys.Stdio } fails { wm.Invalid } {
+    let fonts = Fonts { text: 0, icons: 0, workspace: 0 }
+    try {
+        fonts.text = create(theme.font, theme.font_size, theme.font_weight)?
+        fonts.icons = create(theme.icon_font, theme.icon_size, 400)?
+        fonts.workspace = create(theme.font, theme.workspace_font_size, theme.font_weight)?
+    } catch {
+        wm.Invalid { message } => {
+            fonts.close()
+            fail wm.Invalid { message }
+        }
+    }
+    fonts
+}
+
+pub fn Fonts.close(f: Fonts) needs { wm.Win } {
+    for font in [f.text, f.icons, f.workspace] { let _ = wm.Win.delete_object(font) }
+}
+
+/// The font, or the default one at that size if it isn't installed.
+fn create(face: str, size: i32, weight: i32) -> u64 needs { wm.Win, std.sys.Stdio } fails { wm.Invalid } {
+    // Never lets a missing family select an old bitmap font.
+    let only_truetype: u32 = 7
+    let any_charset: u32 = 1
+    let cleartype: u32 = 5
+    // Zero wide means the family's natural widths. Text is cut short to fit rather than squeezed.
+    let font = wm.Win.create_font(-size, 0, 0, 0, weight, 0, 0, 0, any_charset, only_truetype, 0, cleartype, 0, wm.win.wide(face))
+    if font == 0 { fail wm.Invalid { message: "couldn't create the bar font" } }
+    let actual = face_of(font)
+    if std.text.eq_ignore_ascii_case(actual, face) || std.text.eq_ignore_ascii_case(face, wm.panel.config.DEFAULT_FONT) { return font }
+    std.sys.Stdio.eprintln("Font `$face` resolved to `$actual`; using ${wm.panel.config.DEFAULT_FONT} instead. Run `wm-bar fonts` for installed family names.")
+    let _ = wm.Win.delete_object(font)
+    create(wm.panel.config.DEFAULT_FONT, size, weight)?
+}
+
+/// The family Windows really chose for the font.
+fn face_of(font: u64) -> str needs { wm.Win } {
+    let dc = wm.Win.create_dc(0)
+    let previous = wm.Win.select(dc, font)
+    let name: [u16; 128] = [0; 128]
+    // Counts the zero at the end.
+    let count = wm.Win.font_face(dc, 128, mut name)
+    let _ = wm.Win.select(dc, previous)
+    let _ = wm.Win.delete_dc(dc)
+    wm.win.narrow(name, std.num.max(count - 1, 0).to_u64())
+}
+
+/// The scalable families the bar can use, by name, including those installed for this user only. Names in the
+/// registry can differ.
+pub fn installed() -> Vec<str> needs { wm.Win } {
+    let found = wm.win.Families { names: [0; 65536], count: 0 }
+    let dc = wm.Win.create_dc(0)
+    let _ = wm.Win.enum_fonts(dc, wm.win.LogFont {}, wm.Win.family(), mut found, 0)
+    let _ = wm.Win.delete_dc(dc)
+    let names: Vec<str> = []
+    for i in 0..found.count.to_u64() {
+        let start = i * wm.win.FACE_UNITS
+        let length: u64 = 0
+        while length < wm.win.FACE_UNITS && found.names[start + length] != 0 { length += 1 }
+        names.push(wm.win.narrow(found.names[start..start + length], length))
+    }
+    names.sort()
+    names
+}
+
+/// Windows calls this for each character set of each family.
+@c_fn("wm_family")
+pub fn family(font: wm.win.LogFont, _metrics: u64, kind: u32, mut found: wm.win.Families) -> i32 {
+    let truetype: u32 = 4
+    // Names with an @ are for vertical text.
+    if kind & truetype == 0 || font.face[0] == 0 || font.face[0] == 0x40 { return 1 }
+    if found.count == wm.win.MOST_FAMILIES { return 0 }
+    for i in 0..found.count.to_u64() {
+        let same = true
+        for unit in 0..wm.win.FACE_UNITS {
+            if found.names[i * wm.win.FACE_UNITS + unit] != font.face[unit] {
+                same = false
+                break
+            }
+            if font.face[unit] == 0 { break }
+        }
+        if same { return 1 }
+    }
+    let start = found.count.to_u64() * wm.win.FACE_UNITS
+    for unit in 0..wm.win.FACE_UNITS {
+        if font.face[unit] == 0 { break }
+        found.names[start + unit] = font.face[unit]
+    }
+    found.count += 1
+    1
+}

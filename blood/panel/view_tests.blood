@@ -1,0 +1,92 @@
+namespace wm.panel.view
+
+/// Reads back what was drawn.
+priv shareable extern service Probe {
+    fn pixel(dc: u64, x: i32, y: i32) -> u32 = "GetPixel"
+    fn font_data(dc: u64, table: u32, offset: u32, into: u64, size: u32) -> u32 = "GetFontData"
+}
+
+/// Whether anything but the background is in that part of an 18-pixel bar.
+priv fn has_text(view: View, left: i32, right: i32) -> bool needs { Probe } {
+    for x in left..right { for y in 1i32..17 { if Probe.pixel(view.buffer.dc, x, y) != view.config.colors.background { return true } } }
+    false
+}
+
+test "missing fonts become Segoe UI rather than a bitmap font" {
+    provide { wm.Win, Probe, std.sys.SystemStdio } {
+        let font = wm.panel.fonts.create("wm font that does not exist", 11, 600)?
+        assert wm.panel.fonts.face_of(font) == "Segoe UI"
+        let dc = wm.Win.create_dc(0)
+        let previous = wm.Win.select(dc, font)
+        let bytes = Probe.font_data(dc, 0, 0, 0, 0)
+        let _ = wm.Win.select(dc, previous)
+        let _ = wm.Win.delete_dc(dc)
+        let _ = wm.Win.delete_object(font)
+        assert bytes > 0 && bytes != 0xffff_ffff
+
+        let names = wm.panel.fonts.installed()
+        assert names.contains("Arial") && names.contains("Segoe UI")
+        for i in 1..names.len() { assert names[i - 1] < names[i] }
+        let arial = wm.panel.fonts.create("Arial", 11, 400)?
+        assert wm.panel.fonts.face_of(arial) == "Arial"
+        let _ = wm.Win.delete_object(arial)
+    }
+}
+
+test "workspaces and unicode are drawn without a window" {
+    provide { wm.Win, Probe, std.Unsafe, std.sys.SystemStdio } {
+        let view = View.offscreen(wm.panel.config.Config.parse("")?, 800)?
+        defer view.close()
+        view.state = wm.bar.Snapshot { active: 1, workspaces: 3 }
+        view.revision = 42
+        view.title = "Editor — 日本語 & Blood"
+        view.clock = "08:03"
+        view.cpu = "24%"
+        view.memory = "6.0/16.0 GiB"
+        view.render()
+        assert Probe.pixel(view.buffer.dc, 0, 0) == view.config.colors.background
+        let workspaces = [hit for hit in view.hits if hit.command is .Workspace(_)]
+        assert workspaces.len() == 3 && view.hits.len() == 5
+        assert workspaces[1].command == .Workspace(1) && workspaces[1].revision == 42
+        // The next one starts where this one ends.
+        let area = workspaces[0].area
+        assert view.hit(area.x + area.width, 5) == .Some(workspaces[1])
+    }
+}
+
+test "the compact theme draws the date in the center and the stats on the right" {
+    provide { wm.Win, Probe, std.Unsafe, std.sys.SystemStdio, std.sys.SystemFs } {
+        let view = View.offscreen(wm.panel.config.Config.parse(wm.panel.config.repo_file("crates/bar/themes/yasb.toml")?)?, 1920)?
+        defer view.close()
+        view.state = wm.bar.Snapshot { active: 1, workspaces: 3 }
+        view.revision = 42
+        view.title = "Editor"
+        view.clock = "Mon, 16 Nov 20:03"
+        view.cpu = "24%"
+        view.memory = "6.0/16.0 GiB"
+        view.render()
+        let Some(index) = view.hits.find_index({ hit => hit.command == .Workspace(1) }) else { assert false; return }
+        let active = view.hits[index].area
+        assert active.y == 0 && active.height == 18
+        assert Probe.pixel(view.buffer.dc, active.x, 0) == view.config.colors.active_background
+        assert has_text(view, 870, 1050)
+        assert has_text(view, 1710, 1830)
+        assert has_text(view, 1830, 1918)
+    }
+}
+
+test "what the mode says" {
+    provide { wm.Win, std.Unsafe, std.sys.SystemStdio } {
+        let view = View.offscreen(wm.panel.config.Config.parse("")?, 800)?
+        defer view.close()
+        assert view.text(.Mode) == "Offline"
+        view.revision = 2
+        assert view.text(.Mode) == "Empty"
+        view.state = wm.bar.Snapshot { mode: 4 }
+        assert view.text(.Mode) == "On top"
+        view.state.overview = true
+        assert view.text(.Mode) == "Overview"
+        view.state.paused = true
+        assert view.text(.Mode) == "Paused"
+    }
+}

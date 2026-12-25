@@ -1,0 +1,125 @@
+/// Tells a swipe from the fingers on a touchpad. Pure: `wm.touchpad` reads the fingers.
+namespace wm.swipe
+
+/// The part of the touchpad the fingers cross before the swipe picks an axis.
+priv const DEADZONE: f64 = 0.03
+
+/// The speed, in viewport widths or heights a second, at which a short flick counts.
+priv const FLICK_SPEED: f64 = 1.4
+
+@derive(Copy, Eq, Show)
+pub enum Axis {
+    Horizontal
+    Vertical
+}
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Start(Axis)
+    Update { axis: Axis, offset: i32 }
+    Commit(wm.layout.Direction)
+    Cancel
+}
+
+/// Where the fingers are on a touchpad `width` by `height` units large.
+pub struct Touch {
+    pub ms: u64
+    pub fingers: Vec<wm.win.Point>
+    pub width: i32
+    pub height: i32
+}
+
+/// Follows the middle of the fingers, picks an axis, says how many pixels the windows should follow
+/// by, and commits or cancels on lift by how far and how fast they went.
+pub struct Tracker {
+    priv config: wm.config.Gestures
+    priv active: bool = false
+    priv anchor_x: f64 = 0.0
+    priv anchor_y: f64 = 0.0
+    priv axis: Option<Axis> = .None
+    priv distance: f64 = 0.0
+    priv ms: u64 = 0
+    priv speed: f64 = 0.0
+}
+
+pub fn Tracker.new(config: wm.config.Gestures) -> Tracker { Tracker { config } }
+
+pub fn Tracker.reset(mut t: Tracker) {
+    t.active = false
+    t.axis = .None
+    t.distance = 0.0
+    t.speed = 0.0
+}
+
+/// `viewport` scales the swipe to the screen.
+pub fn Tracker.push(mut t: Tracker, touch: Touch, viewport: wm.layout.Rect) -> Option<Event> {
+    if !t.config.enabled { return .None }
+    let wanted = t.config.fingers.to_u64()
+    if touch.fingers.len() < wanted { return t.lift() }
+    if touch.fingers.len() > wanted {
+        let started = t.axis.is_some()
+        t.reset()
+        return if started { .Some(.Cancel) } else { .None }
+    }
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    for finger in touch.fingers {
+        x += finger.x.to_f64()
+        y += finger.y.to_f64()
+    }
+    x /= touch.fingers.len().to_f64()
+    y /= touch.fingers.len().to_f64()
+
+    if !t.active {
+        t.reset()
+        t.active = true
+        t.anchor_x = x
+        t.anchor_y = y
+        t.ms = touch.ms
+        return .None
+    }
+
+    let across = (x - t.anchor_x) / std.num.max(touch.width, 1).to_f64()
+    let down = (y - t.anchor_y) / std.num.max(touch.height, 1).to_f64()
+    let .Some(axis) = t.axis else {
+        if std.f64.abs(across) < DEADZONE && std.f64.abs(down) < DEADZONE { return .None }
+        let sideways = std.f64.abs(across) >= std.f64.abs(down)
+        if sideways && !t.config.horizontal || !sideways && !t.config.vertical { return .None }
+        let axis: Axis = if sideways { .Horizontal } else { .Vertical }
+        t.axis = .Some(axis)
+        t.distance = if sideways { across } else { down }
+        t.ms = touch.ms
+        return .Some(.Start(axis))
+    }
+
+    let distance = if axis is .Horizontal { across } else { down }
+    if touch.ms > t.ms {
+        let now = (distance - t.distance) / ((touch.ms - t.ms).to_f64() / 1000.0)
+        t.speed = 0.6 * now + 0.4 * t.speed
+    }
+    t.distance = distance
+    t.ms = touch.ms
+    let sign = if t.config.natural { 1.0 } else { -1.0 }
+    let extent = if axis is .Horizontal { viewport.width } else { viewport.height }
+    let offset = distance * sign * (t.config.sensitivity.to_f64() / 100.0) * extent.to_f64()
+    .Some(.Update { axis, offset: std.f64.round(offset).to_i32() })
+}
+
+/// The fingers have left the touchpad.
+priv fn Tracker.lift(mut t: Tracker) -> Option<Event> {
+    let started = t.axis
+    let distance = t.distance
+    let speed = t.speed
+    t.reset()
+    let .Some(axis) = started else { return .None }
+    let threshold = t.config.threshold_percent.to_f64() / 100.0
+    let same_way = (distance < 0.0) == (speed < 0.0)
+    let flick = std.f64.abs(distance) >= threshold / 3.0 && std.f64.abs(speed) >= FLICK_SPEED && same_way
+    if std.f64.abs(distance) < threshold && !flick { return .Some(.Cancel) }
+    let forward = if t.config.natural { distance < 0.0 } else { distance > 0.0 }
+    let direction: wm.layout.Direction = match axis {
+        .Horizontal => if forward { .Right } else { .Left }
+        .Vertical => if forward { .Down } else { .Up }
+    }
+    .Some(.Commit(direction))
+}

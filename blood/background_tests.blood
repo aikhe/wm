@@ -1,0 +1,12 @@
+namespace wm.background
+
+test "saves that pile up end with the latest text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let path = "${std.sys.Env.var("TEMP") ?? "."}\\wm-save-${std.sys.Clock.now()}.txt"
+        let writer = Writer.new()?
+        for i in 0..50 { writer.save(path, "save $i") }
+        Writer.finish(move writer)
+        assert std.sys.Fs.read_text(path)? == "save 49"
+        std.sys.Fs.remove(path)?
+    }
+}

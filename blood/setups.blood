@@ -1,0 +1,216 @@
+/// Setups: named lists of apps, each with the workspace, mode and width it belongs at. Loading one
+/// moves the open windows into place and launches the apps that aren't open; their windows are
+/// placed as they appear.
+///
+/// A setup lists its apps in config.toml, or else in `setups.toml` beside it, which its save key
+/// rewrites from the layout.
+namespace wm.setups
+
+/// A workspace by its name, or by its number counted from 1 at the top.
+@derive(Eq, Show)
+pub enum Spot {
+    Name(str)
+    Number(u32)
+}
+
+pub fn Spot.read(value: toml.Value, at: str) -> Spot fails { wm.Invalid } {
+    match value {
+        .Str(name) => .Name(name.clone())
+        .Int(_) => .Number(wm.decode.count(value, at)?)
+        _ => fail wm.decode.wrong(at, "a workspace's name or number")
+    }
+}
+
+/// A mode in the config. `Ignore` leaves the window alone.
+@derive(Copy, Eq, Show)
+pub enum RuleMode {
+    Tiled
+    Float
+    Sticky
+    Top
+    Ignore
+}
+
+pub fn RuleMode.read(value: toml.Value, at: str) -> RuleMode fails { wm.Invalid } {
+    match wm.decode.text(value, at)? {
+        "tiled" => .Tiled
+        "float" => .Float
+        "sticky" => .Sticky
+        "top" => .Top
+        "ignore" => .Ignore
+        _ => fail wm.decode.wrong(at, "tiled, float, sticky, top or ignore")
+    }
+}
+
+/// `None` for ignore.
+pub fn RuleMode.mode(m: RuleMode) -> Option<wm.layout.Mode> {
+    match m {
+        .Tiled => .Some(.Tiled)
+        .Float => .Some(.Floating)
+        .Sticky => .Some(.Sticky)
+        .Top => .Some(.OnTop)
+        .Ignore => .None
+    }
+}
+
+pub fn RuleMode.word(m: RuleMode) -> str { if m.mode() is .Some(mode) { wm.rules.word_of(mode) } else { "ignore" } }
+
+pub fn RuleMode.of(mode: wm.layout.Mode) -> RuleMode {
+    match mode {
+        .Tiled => .Tiled
+        .Floating => .Float
+        .Sticky => .Sticky
+        .OnTop => .Top
+    }
+}
+
+/// One app in a setup.
+@derive(Eq, Show)
+pub struct App {
+    /// The program file name its windows belong to, case insensitive. Defaults to the file name in
+    /// `run`.
+    pub exe: str = ""
+    pub class: Option<str> = .None
+    pub title_contains: Option<str> = .None
+    /// What to launch when no window matches: a path, a name Windows knows (as in the Run dialog),
+    /// a shortcut or a URL.
+    pub run: Option<str> = .None
+    pub args: Option<str> = .None
+    /// `None` for the workspace on screen.
+    pub workspace: Option<Spot> = .None
+    pub mode: Option<RuleMode> = .None
+    pub width: Option<i32> = .None
+    pub full_width: Option<bool> = .None
+}
+
+pub fn App.read(value: toml.Value, at: str) -> App fails { wm.Invalid } {
+    let app = App {}
+    for entry in wm.decode.table(value, at)? {
+        let name = wm.decode.within(at, entry.key)
+        match entry.key {
+            "exe" => { app.exe = wm.decode.text(entry.value, name)? }
+            "class" => { app.class = .Some(wm.decode.text(entry.value, name)?) }
+            "title_contains" => { app.title_contains = .Some(wm.decode.text(entry.value, name)?) }
+            "run" => { app.run = .Some(wm.decode.text(entry.value, name)?) }
+            "args" => { app.args = .Some(wm.decode.text(entry.value, name)?) }
+            "workspace" => { app.workspace = .Some(Spot.read(entry.value, name)?) }
+            "mode" => { app.mode = .Some(RuleMode.read(entry.value, name)?) }
+            "width" => { app.width = .Some(wm.decode.int(entry.value, name)?) }
+            "full_width" => { app.full_width = .Some(wm.decode.flag(entry.value, name)?) }
+            _ => fail wm.decode.unknown(name)
+        }
+    }
+    app
+}
+
+pub fn read_apps(value: toml.Value, at: str) -> Vec<App> fails { wm.Invalid } {
+    let apps: Vec<App> = []
+    for item in wm.decode.array(value, at)? { apps.push(App.read(item, "$at[${apps.len()}]")?) }
+    apps
+}
+
+/// Fills in `exe` and rejects what can't work. `names` are the named workspaces, or `None` to leave
+/// names unchecked.
+pub fn App.check(move app: App, names: Option<Vec<str>>) -> App fails { wm.Invalid } {
+    if wm.text.trim(app.exe).is_empty() { app.exe = wm.files.name_of(wm.text.trim(app.run ?? "")) }
+    if app.exe.is_empty() { fail wm.Invalid { message: "needs an exe or a run" } }
+    if app.mode == .Some(.Ignore) { fail wm.Invalid { message: "mode cannot be ignore" } }
+    if app.width is .Some(width) && (width < 1 || width > 100000) {
+        fail wm.Invalid { message: "width must be between 1 and 100000" }
+    }
+    check_spot(app.workspace, names)?
+    app
+}
+
+pub fn check_spot(spot: Option<Spot>, names: Option<Vec<str>>) fails { wm.Invalid } {
+    match spot {
+        .Some(.Number(0)) => fail wm.Invalid { message: "workspaces are numbered from 1" }
+        .Some(.Name(name)) => {
+            if names is .Some(known) && !known.contains(name) {
+                fail wm.Invalid { message: "unknown workspace `$name`" }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn App.matches(app: App, exe: str, class: str, title: str) -> bool {
+    if !std.text.eq_ignore_ascii_case(app.exe, exe) { return false }
+    if app.class is .Some(name) && name != class { return false }
+    if app.title_contains is .Some(part) { title.contains(part) } else { true }
+}
+
+/// The width set here, completed from `before` or the default.
+pub fn App.width_from(app: App, before: Option<wm.layout.Width>, default_pixels: i32) -> Option<wm.layout.Width> {
+    complete_width(app.width, app.full_width, before, default_pixels)
+}
+
+pub fn complete_width(pixels: Option<i32>, full: Option<bool>, before: Option<wm.layout.Width>, default_pixels: i32) -> Option<wm.layout.Width> {
+    if pixels.is_none() && full.is_none() { return before }
+    let known = before ?? wm.layout.Width { pixels: default_pixels, full: false }
+    .Some(wm.layout.Width { pixels: pixels ?? known.pixels, full: full ?? known.full })
+}
+
+@derive(Eq, Show)
+pub struct Setup {
+    pub name: str
+    pub apps: Vec<App>
+    /// Its apps live in setups.toml, so its save key may rewrite them.
+    pub saved: bool
+}
+
+pub fn path(config: str) -> str { wm.files.beside(config, "setups.toml") }
+
+/// The saved setups as setups.toml holds them.
+pub fn render(setups: Vec<Setup>) -> str {
+    let text = "# Written by wm when a setup's save_key is pressed, from the layout at the time.\n# Edit freely. Setups that list apps in config.toml are not kept here.\n"
+    for setup in setups {
+        if !setup.saved { continue }
+        for app in setup.apps {
+            text.push("\n[[${key(setup.name)}]]\nexe = ${quote(app.exe)}\n")
+            if app.class is .Some(class) { text.push("class = ${quote(class)}\n") }
+            if app.title_contains is .Some(part) { text.push("title_contains = ${quote(part)}\n") }
+            if app.run is .Some(run) { text.push("run = ${quote(run)}\n") }
+            if app.args is .Some(args) { text.push("args = ${quote(args)}\n") }
+            match app.workspace {
+                .Some(.Name(name)) => text.push("workspace = ${quote(name)}\n")
+                .Some(.Number(number)) => text.push("workspace = $number\n")
+                .None => {}
+            }
+            if app.mode is .Some(mode) { text.push("mode = ${quote(mode.word())}\n") }
+            if app.width is .Some(width) { text.push("width = $width\n") }
+            if app.full_width is .Some(full) { text.push("full_width = $full\n") }
+        }
+    }
+    text
+}
+
+/// Writes setups.toml, or prints why it couldn't.
+pub fn save(path: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("couldn't save $path: $kind")
+    }
+}
+
+/// A TOML key, quoted only when it has to be.
+priv fn key(name: str) -> str { if toml.is_valid_bare_key(name) { name.clone() } else { quote(name) } }
+
+priv fn quote(text: str) -> str {
+    let quoted = "\""
+    for c: u32 in text.chars() {
+        if c == 0x22 {
+            quoted.push("\\\"")
+        } else if c == 0x5c {
+            quoted.push("\\\\")
+        } else if c < 0x20 || c >= 0x7f && c < 0xa0 {
+            let digits: [u8] = "0123456789ABCDEF"
+            quoted.push("\\u00")
+            quoted.push_scalar(digits[(c / 16).to_u64()].to_u32())
+            quoted.push_scalar(digits[(c % 16).to_u64()].to_u32())
+        } else {
+            quoted.push_scalar(c)
+        }
+    }
+    quoted.push("\"")
+    quoted
+}

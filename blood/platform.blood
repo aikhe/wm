@@ -1,0 +1,212 @@
+namespace wm
+
+/// Everything the manager does to the outside world, so that its lifecycle, races, recovery,
+/// scratchpad and pausing can be tested without touching the live desktop.
+pub service Platform {
+    fn visible_windows() -> Vec<wm.window.Window>;
+    fn is_visible(window: wm.window.Window) -> bool;
+    fn foreground() -> Option<wm.window.Window>;
+    fn desktop() -> wm.window.Window;
+    fn info(window: wm.window.Window) -> wm.window.Info;
+    fn skip(window: wm.window.Window, info: wm.window.Info) -> Option<wm.window.Skip>;
+    fn exe(window: wm.window.Window) -> Option<str>;
+    fn exe_path(window: wm.window.Window) -> Option<str>;
+    fn class(window: wm.window.Window) -> str;
+    fn title(window: wm.window.Window) -> str;
+    fn bounds(window: wm.window.Window) -> wm.layout.Rect;
+    fn topmost(window: wm.window.Window) -> bool;
+    fn cloaked(window: wm.window.Window) -> bool;
+    /// Whether it was wm that cloaked it.
+    fn is_marked_cloaked(window: wm.window.Window) -> bool;
+    fn set_cloak(window: wm.window.Window, cloaked: bool) -> bool;
+    fn uncloak_all();
+    fn mark_parked(window: wm.window.Window, parked: bool);
+    fn is_parked(window: wm.window.Window) -> bool;
+    fn place(window: wm.window.Window, rect: wm.layout.Rect) -> bool;
+    fn place_behind(window: wm.window.Window, other: wm.window.Window);
+    fn set_topmost(window: wm.window.Window, topmost: bool);
+    fn close(window: wm.window.Window);
+    fn focus(window: wm.window.Window);
+    fn snapshot(window: wm.window.Window) -> Option<wm.window.Snapshot>;
+    fn restore(window: wm.window.Window, snapshot: wm.window.Snapshot);
+    /// The height of all the screens together.
+    fn screen_height() -> i32;
+    fn work_area() -> wm.layout.Rect fails { wm.Invalid };
+    /// Nanoseconds from some fixed point.
+    fn now() -> u64;
+
+    /// Tells the bar.
+    fn publish(state: wm.bar.Snapshot);
+    fn record(kind: wm.bar.Diag, window: u64, code: u32);
+    /// Registers these hotkeys in place of the ones before, or keeps those if any can't be.
+    fn set_hotkeys(bindings: Vec<wm.bindings.Binding>) fails { wm.Invalid };
+    fn set_hooks(enabled: bool);
+    fn load_rules() -> wm.rules.Rules;
+    fn save_rules(mut rules: wm.rules.Rules);
+    fn load_session() -> wm.session.Saved;
+    fn save_session(text: str);
+    fn save_setups(path: str, text: str);
+    fn launch(apps: Vec<wm.background.Launch>);
+
+    fn configure_presentation(config: wm.config.Config);
+    fn cancel_swipe();
+    fn is_overview_open() -> bool;
+    fn open_overview();
+    fn close_overview(layout: wm.layout.Workspaces<wm.window.Window>, placements: Vec<wm.layout.Placement<wm.window.Window>>);
+    fn show_overview(layout: wm.layout.Workspaces<wm.window.Window>, placements: Vec<wm.layout.Placement<wm.window.Window>>);
+    fn overview_target(x: i32, y: i32) -> Option<wm.overview.Target>;
+    fn focus_overview();
+    fn is_covering() -> bool;
+    fn is_veiled(window: wm.window.Window) -> bool;
+    fn has_picture(window: wm.window.Window) -> bool;
+    fn is_presenting() -> bool;
+    fn present(slides: Vec<wm.animation.Slide<wm.window.Window>>, bounds: wm.layout.Rect, rate: Option<f64>, hold: bool);
+    /// Ends whatever is moving.
+    fn settle_presentation();
+}
+
+namespace wm.platform
+
+/// What wm keeps open on the real desktop.
+pub struct Desk {
+    pub bar: wm.bar.Host
+    pub cloaker: wm.cloak.Cloaker
+    pub stage: wm.stage.Stage
+    pub overview: wm.overview.Overview
+    pub touchpad: wm.touchpad.Touchpad
+    pub hotkeys: wm.bindings.Hotkeys
+    priv hooks: wm.events.Hooks
+}
+
+/// Takes the hotkeys first: if another app has one, nothing else has happened yet.
+pub fn Desk.new(config: wm.config.Config) -> Desk needs { wm.Win, std.Unsafe, std.sys.Clock } fails { wm.Invalid } {
+    let hotkeys = wm.bindings.Hotkeys { bindings: [] }
+    replace_hotkeys(mut hotkeys, config.bindings)?
+    let overview = wm.overview.Overview.new(config.style, config.animations)?
+    let stage = wm.stage.Stage.new(overview.window())?
+    let touchpad = wm.touchpad.Touchpad.new(config.gestures)?
+    let bar = wm.bar.Host.new()?
+    let cloaker = wm.cloak.Cloaker.new()?
+    Desk { bar, cloaker, stage, overview, touchpad, hotkeys, hooks: wm.events.Hooks.listen() }
+}
+
+/// Call it once the windows are back where they were.
+pub fn Desk.close(mut d: Desk) needs { wm.Win, wm.cloak.Shell, std.Unsafe } {
+    d.hooks.unhook()
+    d.bar.close()
+    d.cloaker.disconnect()
+    // Before the overview, whose window it's above.
+    d.stage.close()
+    d.overview.destroy()
+    d.touchpad.close()
+    for binding in d.hotkeys.bindings { let _ = wm.Win.unregister_hotkey(0, binding.chord.id()) }
+}
+
+priv fn replace_hotkeys(mut hotkeys: wm.bindings.Hotkeys, bindings: Vec<wm.bindings.Binding>) needs { wm.Win } fails { wm.Invalid } {
+    hotkeys.replace_with(
+        bindings.clone(),
+        { chord =>
+            let made = wm.Win.register_hotkey(0, chord.id(), chord.modifiers, chord.key)
+            if made == 0 { .Some(wm.win.last_reason()) } else { .None }
+        },
+        { chord => let _ = wm.Win.unregister_hotkey(0, chord.id()) },
+    )?
+}
+
+/// The primary monitor's area, minus the taskbar.
+pub fn work_area() -> wm.layout.Rect needs { wm.Win } fails { wm.Invalid } {
+    let get_work_area: u32 = 0x30
+    let area = wm.win.Bounds {}
+    if wm.Win.system_parameter(get_work_area, 0, mut area, 0) == 0 {
+        fail wm.Invalid { message: "couldn't measure the screen: ${wm.win.last_reason()}" }
+    }
+    area.rect()
+}
+
+pub layer Platform.Live(
+    desk: view std.sync.Mutex<Desk>,
+    writer: view wm.background.Writer,
+    launcher: view wm.background.Launcher,
+): wm.Platform needs { wm.Win, wm.cloak.Shell, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    fn visible_windows() -> Vec<wm.window.Window> { wm.window.visible() }
+    fn is_visible(window: wm.window.Window) -> bool { window.is_visible() }
+    fn foreground() -> Option<wm.window.Window> { wm.window.foreground() }
+    fn desktop() -> wm.window.Window { wm.window.desktop() }
+    fn info(window: wm.window.Window) -> wm.window.Info { window.info() }
+    fn skip(window: wm.window.Window, info: wm.window.Info) -> Option<wm.window.Skip> { window.skip(info) }
+    fn exe(window: wm.window.Window) -> Option<str> { window.exe() }
+    fn exe_path(window: wm.window.Window) -> Option<str> { window.exe_path() }
+    fn class(window: wm.window.Window) -> str { window.class() }
+    fn title(window: wm.window.Window) -> str { window.title() }
+    fn bounds(window: wm.window.Window) -> wm.layout.Rect { window.bounds() }
+    fn topmost(window: wm.window.Window) -> bool { window.topmost() }
+    fn cloaked(window: wm.window.Window) -> bool { window.cloaked() }
+    fn is_marked_cloaked(window: wm.window.Window) -> bool { wm.cloak.is_cloaked(window) }
+    fn set_cloak(window: wm.window.Window, cloaked: bool) -> bool {
+        desk.with { mut d => d.cloaker.set(window, cloaked) }
+    }
+    fn uncloak_all() { desk.with { mut d => d.cloaker.uncloak_all() } }
+    fn mark_parked(window: wm.window.Window, parked: bool) { wm.cloak.mark_parked(window, parked) }
+    fn is_parked(window: wm.window.Window) -> bool { wm.cloak.is_parked(window) }
+    fn place(window: wm.window.Window, rect: wm.layout.Rect) -> bool { window.place(rect) }
+    fn place_behind(window: wm.window.Window, other: wm.window.Window) { window.place_behind(other) }
+    fn set_topmost(window: wm.window.Window, topmost: bool) { window.set_topmost(topmost) }
+    fn close(window: wm.window.Window) { window.close() }
+    fn focus(window: wm.window.Window) { window.focus() }
+    fn snapshot(window: wm.window.Window) -> Option<wm.window.Snapshot> { window.snapshot() }
+    fn restore(window: wm.window.Window, snapshot: wm.window.Snapshot) { window.restore(snapshot) }
+    fn screen_height() -> i32 { wm.Win.metric(79) }
+    fn work_area() -> wm.layout.Rect fails { wm.Invalid } { work_area()? }
+    fn now() -> u64 { std.sys.Clock.now() }
+
+    fn publish(state: wm.bar.Snapshot) { desk.with { mut d => d.bar.publish(state) } }
+    fn record(kind: wm.bar.Diag, window: u64, code: u32) { desk.with { mut d => d.bar.record(kind, window, code) } }
+    fn set_hotkeys(bindings: Vec<wm.bindings.Binding>) fails { wm.Invalid } {
+        let refused: Option<wm.Invalid> = desk.with { mut d =>
+            try {
+                replace_hotkeys(mut d.hotkeys, bindings)?
+                .None
+            } catch { wm.Invalid { message } => .Some(wm.Invalid { message }) }
+        }
+        if refused is .Some(why) { fail wm.Invalid { message: why.message.clone() } }
+    }
+    fn set_hooks(enabled: bool) { desk.with { mut d => if enabled { d.hooks.rehook() } else { d.hooks.unhook() } } }
+    fn load_rules() -> wm.rules.Rules { wm.rules.Rules.load() }
+    fn save_rules(mut rules: wm.rules.Rules) { rules.save() }
+    fn load_session() -> wm.session.Saved { wm.session.load() }
+    fn save_session(text: str) { if wm.session.default_path() is .Some(path) { writer.save(path, text) } }
+    fn save_setups(path: str, text: str) { writer.save(path, text) }
+    fn launch(apps: Vec<wm.background.Launch>) { for app in apps { launcher.launch(app.clone()) } }
+
+    fn configure_presentation(config: wm.config.Config) {
+        desk.with { mut d =>
+            d.stage.finish()
+            d.overview.configure(config.style, config.animations)
+            d.touchpad.configure(config.gestures)
+        }
+    }
+    fn cancel_swipe() { desk.with { mut d => d.touchpad.cancel() } }
+    fn is_overview_open() -> bool { desk.with { mut d => d.overview.is_open() } }
+    fn open_overview() { desk.with { mut d => d.overview.open() } }
+    fn close_overview(layout: wm.layout.Workspaces<wm.window.Window>, placements: Vec<wm.layout.Placement<wm.window.Window>>) {
+        desk.with { mut d => d.overview.close(layout, placements, mut d.stage) }
+    }
+    fn show_overview(layout: wm.layout.Workspaces<wm.window.Window>, placements: Vec<wm.layout.Placement<wm.window.Window>>) {
+        desk.with { mut d => d.overview.show(layout, placements, mut d.stage) }
+    }
+    fn overview_target(x: i32, y: i32) -> Option<wm.overview.Target> { desk.with { mut d => d.overview.target(x, y) } }
+    fn focus_overview() { desk.with { mut d => d.overview.window() }.focus() }
+    fn is_covering() -> bool { desk.with { mut d => d.stage.covering() } }
+    fn is_veiled(window: wm.window.Window) -> bool { desk.with { mut d => d.stage.veils(window) } }
+    fn has_picture(window: wm.window.Window) -> bool { desk.with { mut d => d.stage.shows(window) } }
+    fn is_presenting() -> bool { desk.with { mut d => d.stage.is_presenting() } }
+    fn present(slides: Vec<wm.animation.Slide<wm.window.Window>>, bounds: wm.layout.Rect, rate: Option<f64>, hold: bool) {
+        desk.with { mut d => d.stage.present(slides, bounds, rate, hold) }
+    }
+    fn settle_presentation() {
+        desk.with { mut d =>
+            d.stage.finish()
+            d.overview.finish()
+        }
+    }
+}

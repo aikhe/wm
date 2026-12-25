@@ -1,0 +1,145 @@
+/// Remembers how each kind of window was last kept, how wide its column was and which named
+/// workspace it was on, so the next one of that kind opens the same way, in this run or a later one.
+///
+/// The rules live in `%APPDATA%\wm\rules.txt`, one per line, with tabs between the mode, the
+/// program's file name, the window class and, when set, the column width in pixels, `full`, and `@`
+/// before the workspace's name. A kind that opens in its default mode at the default width on the
+/// workspace on screen needs no rule.
+namespace wm.rules
+
+/// A kind of window: its program's file name, then its window class.
+@derive(Eq, Ord, Show)
+priv struct Kind {
+    exe: str
+    class: str
+}
+
+/// How windows of one kind open.
+@derive(Eq, Show)
+pub struct Rule {
+    pub mode: wm.layout.Mode
+    /// The width of the window's column whenever it's tiled, or `None` for the default.
+    pub width: Option<wm.layout.Width>
+    /// The named workspace the kind was last on, where it opens while none of its windows are
+    /// open. `None` for the workspace on screen.
+    pub workspace: Option<str>
+}
+
+/// The rule of a kind without one, whose default mode is `mode`.
+pub fn Rule.opening(mode: wm.layout.Mode) -> Rule {
+    Rule { mode, width: .None, workspace: .None }
+}
+
+/// The word a mode is saved as.
+pub fn word_of(mode: wm.layout.Mode) -> str {
+    match mode {
+        .Tiled => "tiled"
+        .Floating => "float"
+        .Sticky => "sticky"
+        .OnTop => "top"
+    }
+}
+
+/// The mode saved as `word`.
+pub fn mode_of(word: str) -> Option<wm.layout.Mode> {
+    match word {
+        "tiled" => .Some(.Tiled)
+        "float" => .Some(.Floating)
+        "sticky" => .Some(.Sticky)
+        "top" => .Some(.OnTop)
+        _ => .None
+    }
+}
+
+pub struct Rules {
+    /// `None` when there is nowhere to keep the file. The rules then only last for this run.
+    priv path: Option<str>
+    priv rules: std.BTreeMap<Kind, Rule>
+    /// Whether the rules have changed since the file was read.
+    priv unsaved: bool
+}
+
+/// Reads the rules file. A missing or unreadable one means no rules.
+pub fn Rules.load() -> Rules needs { std.sys.Env, std.sys.Fs } {
+    Rules.read(wm.files.data_path("rules.txt"))
+}
+
+pub fn Rules.read(move path: Option<str>) -> Rules needs { std.sys.Fs } {
+    let text = if path is .Some(file) { std.sys.Fs.read_text(file) ?? "" } else { "" }
+    Rules { path, rules: parse(text), unsaved: false }
+}
+
+/// The rule for windows of this kind: its default mode, `opening`, at the default width unless
+/// something else was set.
+pub fn Rules.get_by(r: Rules, exe: Option<str>, class: str, opening: wm.layout.Mode) -> Rule {
+    let .Some(program) = exe else { return Rule.opening(opening) }
+    r.rules.get_cloned(Kind { exe: program.clone(), class: class.clone() }) ?? Rule.opening(opening)
+}
+
+/// Sets the rule for windows of this kind, whose default mode is `opening`.
+pub fn Rules.set_by(mut r: Rules, exe: Option<str>, class: str, rule: Rule, opening: wm.layout.Mode) {
+    let .Some(program) = exe else { return }
+    let kind = Kind { exe: program.clone(), class: class.clone() }
+    let default = Rule.opening(opening)
+    let old = if rule == default { r.rules.remove(kind) } else { r.rules.replace(kind, rule.clone()) }
+    if (old ?? default) != rule { r.unsaved = true }
+}
+
+/// Writes the rules to the file if they have changed.
+pub fn Rules.save(mut r: Rules) needs { std.sys.Fs, std.sys.Stdio } {
+    if !r.unsaved { return }
+    let .Some(path) = r.path.clone() else { return }
+    try {
+        write_in_place(path, render(r.rules))?
+        r.unsaved = false
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("couldn't save $path: $kind")
+    }
+}
+
+/// `std.sys.Fs.write` swaps in a new file, which would turn a link at `path` into a plain file.
+priv fn write_in_place(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    wm.files.make_folders(wm.files.folder_of(path))?
+    let file = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, text)?
+}
+
+/// Lines that aren't a rule are skipped.
+priv fn parse(text: str) -> std.BTreeMap<Kind, Rule> {
+    let rules: std.BTreeMap<Kind, Rule> = std.BTreeMap.new()
+    for line in wm.text.lines(text) {
+        let fields = line.split("\t")
+        if fields.len() < 3 { continue }
+        let .Some(mode) = mode_of(fields[0]) else { continue }
+        let pixels: Option<i32> = .None
+        let full = false
+        let workspace: Option<str> = .None
+        for field in fields[3..] {
+            if field.starts_with("@") {
+                workspace = .Some("${field[1..]}")
+            } else if field == "full" {
+                full = true
+            } else {
+                if wm.text.int(field) is .Some(number) { pixels = .Some(number) }
+            }
+        }
+        let width: Option<wm.layout.Width> = if pixels is .Some(pixels) { .Some(wm.layout.Width { pixels, full }) } else { .None }
+        rules.insert(Kind { exe: fields[1].clone(), class: fields[2].clone() }, Rule { mode, width, workspace })
+    }
+    rules
+}
+
+priv fn render(rules: std.BTreeMap<Kind, Rule>) -> str {
+    let text = ""
+    rules.for_each { kind, rule =>
+        text.push("${word_of(rule.mode)}\t${kind.exe}\t${kind.class}")
+        if rule.width is .Some(width) {
+            text.push("\t${width.pixels}")
+            if width.full { text.push("\tfull") }
+        }
+        if rule.workspace is .Some(name) { text.push("\t@$name") }
+        text.push("\n")
+    }
+    text
+}

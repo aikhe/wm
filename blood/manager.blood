@@ -1,0 +1,1348 @@
+/// Keeps the real windows as the layout has them, and the layout as the user and the apps change it.
+namespace wm.manager
+
+/// Where a window was last sent.
+@derive(Copy, Eq)
+priv struct Placed {
+    window: wm.window.Window
+    rect: wm.layout.Rect
+}
+
+/// The windows on the desktop, from the top, and the real frames of those in the layout.
+priv struct Seen {
+    z_order: Vec<wm.window.Window> = []
+    frames: Vec<Placed> = []
+}
+
+@derive(Copy)
+priv struct Untiled {
+    window: wm.window.Window
+    snapshot: wm.window.Snapshot
+}
+
+/// A window's program and class, which it keeps for as long as it exists. Asking Windows for the program
+/// takes longer than all else a hotkey does.
+priv struct Kind {
+    window: wm.window.Window
+    exe: str
+    class: str
+}
+
+@derive(Copy)
+priv struct Quiet {
+    window: wm.window.Window
+    since: u64
+}
+
+/// The setup loaded last, whose apps take their places as their windows appear, for a while.
+priv struct Loading {
+    apps: Vec<wm.setups.App>
+    /// The window each app has, once one has appeared.
+    claimed: Vec<Option<wm.window.Window>>
+    since: u64
+}
+
+/// How long a setup's launched apps have to show their windows, in nanoseconds. Apps are slow just
+/// after signing in.
+priv const LAUNCH_WAIT: u64 = 120_000_000_000
+
+/// How long after a window is placed without focus its app taking the keyboard is undone, in
+/// nanoseconds.
+priv const QUIET: u64 = 3_000_000_000
+
+pub struct Manager {
+    pub config: wm.config.Config
+    pub layout: wm.layout.Workspaces<wm.window.Window>
+    /// Where each window was last sent, so unchanged ones aren't moved again.
+    priv placed: Vec<Placed>
+    /// Where each window sits when it isn't tiled: taken before we first move it and again whenever it
+    /// stops floating, kept until it's destroyed.
+    priv untiled: Vec<Untiled>
+    /// Of the windows in the layout, kept until they're destroyed.
+    priv kinds: Vec<Kind>
+    /// The mode and width each kind of window was last given, which new ones open with.
+    priv rules: wm.rules.Rules
+    /// The order the overview stacks its pictures in, top first: the desktop's when it opened, with each
+    /// window chosen there since brought to the top as it would be on the desktop.
+    priv overview_order: Vec<wm.window.Window>
+    /// The window last brought to the top of `overview_order`.
+    priv overview_chosen: Option<wm.window.Window>
+    /// The keyboard is to go to the layout's focused window as soon as the pictures allow it.
+    pub deferred: bool
+    /// Where the save key writes setups.
+    priv setups_file: str
+    priv loading: Option<Loading>
+    /// Windows placed without focus, and when. Their app may take the keyboard as they open, and ours
+    /// takes it back.
+    priv quiet: Vec<Quiet>
+    /// When paused, all windows are restored and tiling is suspended until resumed.
+    pub paused: bool
+    /// The session as last saved, so it's only written when the layout changes.
+    priv last_session: str
+    /// The desktop as a touchpad swipe found it.
+    pub swipe_base: Option<Vec<wm.stage.SceneWindow<wm.window.Window>>>
+}
+
+/// Puts the windows already open back where the last run left them, recovers any off-stage windows from an
+/// interrupted animation, and adopts the others left to right as they sit on screen.
+pub fn Manager.new(move config: wm.config.Config, viewport: wm.layout.Rect, setups_file: str) -> Manager needs { wm.Platform, std.sys.Stdio } {
+    let layout: wm.layout.Workspaces<wm.window.Window> = wm.layout.Workspaces.new(viewport, config.layout.gap)
+    layout.configure(viewport, config.layout.gap, config.options.clone())
+    layout.name(config.workspaces)
+    let m = Manager {
+        layout,
+        placed: [],
+        untiled: [],
+        kinds: [],
+        rules: wm.Platform.load_rules(),
+        overview_order: [],
+        overview_chosen: .None,
+        deferred: false,
+        setups_file: setups_file.clone(),
+        loading: .None,
+        quiet: [],
+        paused: false,
+        last_session: "",
+        swipe_base: .None,
+        config,
+    }
+    // A run that was killed leaves its off-screen windows cloaked, and cloaked windows aren't adopted.
+    wm.Platform.uncloak_all()
+    m.recover_parked()
+
+    let open = tileable()
+    let restored = m.restore([item.window for item in open])
+    if !restored.is_empty() { m.log("restored ${restored.len()}") }
+    open.retain { item => !restored.contains(item.window) }
+    open.sort_by_key { item => item.x }
+    for item in open { if m.adopt(item.window) { m.log("adopted") } }
+
+    if wm.Platform.foreground() is .Some(window) && m.quiet_index(window).is_none() && !m.layout.is_scratchpad(window) {
+        let _ = m.layout.focus(window)
+    }
+    // A restart keeps the layout it restored; the setup is for a fresh start.
+    if m.config.startup_setup is .Some(index) && restored.is_empty() { let _ = m.load_setup(index) }
+    m.apply()
+    m
+}
+
+/// Puts everything back as it was, for when wm exits.
+pub fn Manager.close(mut m: Manager) needs { wm.Platform } {
+    wm.Platform.save_rules(mut m.rules)
+    m.persist_session(true)
+    wm.Platform.uncloak_all()
+    m.restore_windows()
+}
+
+@derive(Copy)
+priv struct Open {
+    window: wm.window.Window
+    x: i32
+}
+
+/// The windows on the desktop that belong in the layout, from the top.
+priv fn tileable() -> Vec<Open> needs { wm.Platform } {
+    let open: Vec<Open> = []
+    for window in wm.Platform.visible_windows() {
+        let info = wm.Platform.info(window)
+        if wm.Platform.skip(window, info).is_none() { open.push(Open { window, x: info.bounds.x }) }
+    }
+    open
+}
+
+/// Pulls back any window left parked off-stage beneath the screen by a crash mid-animation.
+priv fn Manager.recover_parked(m: Manager) needs { wm.Platform } {
+    let view = m.layout.viewport()
+    let screen_height = std.num.max(wm.Platform.screen_height(), view.height)
+    for window in wm.Platform.visible_windows() {
+        if !wm.Platform.is_parked(window) { continue }
+        wm.Platform.mark_parked(window, false)
+        let bounds = wm.Platform.bounds(window)
+        if !is_off_stage(bounds, view) { continue }
+        let _ = wm.Platform.place(window, wm.layout.Rect {
+            x: std.num.clamp(bounds.x, view.x, view.x + view.width - 100),
+            y: std.num.clamp(bounds.y - screen_height, view.y, view.y + view.height - 100),
+            width: std.num.clamp(bounds.width, 100, view.width),
+            height: std.num.clamp(bounds.height, 100, view.height),
+        })
+        wm.Platform.record(.OffstageRecovered, window.handle, 0)
+    }
+}
+
+pub fn Manager.reload(mut m: Manager, move update: wm.watcher.Update) needs { wm.Platform, std.sys.Stdio } {
+    match move update {
+        .Accepted(config) => {
+            let viewport = m.prepare(config) catch {
+                wm.Invalid { message } => {
+                    reject(message)
+                    return
+                }
+            }
+            wm.Platform.configure_presentation(config)
+            m.layout.configure(viewport, config.layout.gap, config.options.clone())
+            m.layout.name(config.workspaces)
+            m.config = move config
+            if m.paused {
+                m.publish()
+            } else {
+                m.apply()
+                m.stack_floats_above_tiles()
+            }
+            wm.out.line("Config reloaded. App rules/default widths apply when windows next join.")
+        }
+        .Rejected(why) => reject(why)
+    }
+}
+
+priv fn reject(why: str) needs { wm.Platform, std.sys.Stdio } {
+    wm.Platform.record(.ReloadRejected, 0, 0)
+    std.sys.Stdio.eprintln("Config reload rejected; previous settings kept: $why")
+}
+
+/// Checks the config against the screen and takes its hotkeys, which is all that can still fail.
+priv fn Manager.prepare(m: Manager, config: wm.config.Config) -> wm.layout.Rect needs { wm.Platform } fails { wm.Invalid } {
+    let viewport = config.viewport(wm.Platform.work_area()?)?
+    wm.Platform.set_hotkeys(if m.paused { wm.bindings.pause_bindings(config.bindings) } else { config.bindings.clone() })?
+    viewport
+}
+
+priv fn Manager.toggle_pause(mut m: Manager) needs { wm.Platform, std.sys.Stdio } {
+    if m.paused { m.resume() } else { m.pause() }
+}
+
+priv fn Manager.pause(mut m: Manager) needs { wm.Platform, std.sys.Stdio } {
+    m.settle()
+    if wm.Platform.is_overview_open() {
+        wm.Platform.close_overview(m.layout, m.stacked(m.layout.focused(), m.overview_order))
+        wm.Platform.settle_presentation()
+    }
+    wm.Platform.cancel_swipe()
+    m.swipe_base = .None
+    m.paused = true
+    wm.Platform.set_hooks(false)
+    wm.Platform.set_hotkeys(wm.bindings.pause_bindings(m.config.bindings)) catch { wm.Invalid { .. } => {} }
+    wm.Platform.uncloak_all()
+    m.restore_windows()
+    m.publish()
+    m.log_always("Paused")
+}
+
+priv fn Manager.resume(mut m: Manager) needs { wm.Platform, std.sys.Stdio } {
+    m.paused = false
+    wm.Platform.set_hotkeys(m.config.bindings) catch {
+        wm.Invalid { message } => {
+            wm.Platform.record(.HotkeyFailed, 0, 0)
+            std.sys.Stdio.eprintln("Resume hotkey warning: $message")
+        }
+    }
+    wm.Platform.set_hooks(true)
+
+    // Reconcile against whatever opened or closed while paused.
+    let live = [item.window for item in tileable()]
+    for placement in m.layout.placements() {
+        let window = placement.window
+        if !live.contains(window) {
+            m.untiled.retain { known => known.window != window }
+            let _ = m.layout.remove(window)
+        } else if m.layout.mode(window) == .Some(.OnTop) {
+            wm.Platform.set_topmost(window, true)
+        }
+    }
+    // While paused, Windows may have given the handle of a window that closed to another.
+    m.kinds.clear()
+    for window in live {
+        if m.layout.contains(window) {
+            if wm.Platform.exe(window) is .Some(exe) { m.know(window, exe, wm.Platform.class(window)) }
+        } else {
+            let _ = m.adopt(window)
+        }
+    }
+    m.placed.clear()
+    m.apply()
+    m.stack_floats_above_tiles()
+    m.focus_layout()
+    m.log_always("Resumed")
+}
+
+priv fn Manager.restore_windows(m: Manager) needs { wm.Platform } {
+    for known in m.untiled {
+        if wm.Platform.is_parked(known.window) { wm.Platform.mark_parked(known.window, false) }
+        match m.layout.mode(known.window) {
+            .Some(.Floating) | .Some(.Sticky) => {}
+            .Some(.OnTop) => wm.Platform.set_topmost(known.window, false)
+            .Some(.Tiled) | .None => wm.Platform.restore(known.window, known.snapshot)
+        }
+    }
+}
+
+/// Carries out a hotkey or agent action. Returns `true` when the manager should exit.
+pub fn Manager.perform(mut m: Manager, action: wm.bindings.Action) -> bool needs { wm.Platform, std.sys.Stdio } {
+    if action is .Quit { return true }
+    if action is .TogglePause {
+        m.toggle_pause()
+        return false
+    }
+    if m.paused || action is .Reload { return false }
+    if action is .SaveSetup(index) {
+        m.save_setup(index)
+        return false
+    }
+    let active = m.layout.active_workspace().index
+    let in_overview = wm.Platform.is_overview_open()
+    let slides = action is .Focus(_) | .Move(_) | .Workspace(_) | .Send(_) && !in_overview && m.config.animations.enabled
+    let seen = if slides { m.look() } else { Seen {} }
+    let before = if slides { m.scene(seen, true) } else { [] }
+    // A window that changes size or mode does so at once, at rest. In the overview its card just moves.
+    let reshapes = action is .CycleWidth | .Resize(_) | .ToggleFull | .Toggle(_) | .ScratchpadMark | .ScratchpadToggle | .LoadSetup(_)
+    if reshapes && !in_overview { m.settle() }
+
+    if !m.act(action) {
+        if m.config.behavior.log_events && !(action is .Close) { wm.out.line("${wm.text.pad(m.name_of(action), 17)} nothing to do") }
+        return false
+    }
+    if action is .CycleWidth | .Resize(_) | .ToggleFull { m.record_width() }
+    if slides { m.slide(before, seen, passes(action, active)) }
+    m.apply()
+    if action is .ScratchpadToggle { m.stack_floats_above_tiles() }
+    m.focus_layout()
+    if m.config.behavior.log_events { m.log_always(m.name_of(action)) }
+    if action is .Send(_) | .Move(.Up) | .Move(.Down) && m.layout.focused() is .Some(window) { m.record_workspace(window) }
+    false
+}
+
+/// The action as the log has it.
+priv fn Manager.name_of(m: Manager, action: wm.bindings.Action) -> str {
+    let .LoadSetup(index) = action else { return wm.text.unqualified("$action") }
+    if index < m.config.setups.len() { "Setup ${m.config.setups[index].name}" } else { "Setup ?" }
+}
+
+/// The way workspaces pass when the action changes them, or `None` within one.
+priv fn passes(action: wm.bindings.Action, active: u64) -> Option<wm.layout.Direction> {
+    match action {
+        .Focus(.Up) | .Move(.Up) => .Some(.Up)
+        .Focus(.Down) | .Move(.Down) => .Some(.Down)
+        .Workspace(index) | .Send(index) => if index == active { .None } else if index < active { .Some(.Up) } else { .Some(.Down) }
+        _ => .None
+    }
+}
+
+/// Returns `false` if it changed nothing.
+priv fn Manager.act(mut m: Manager, action: wm.bindings.Action) -> bool needs { wm.Platform, std.sys.Stdio } {
+    match action {
+        .Focus(direction) => m.layout.focus_toward(direction)
+        .Move(direction) => m.layout.move_toward(direction)
+        .Workspace(index) => m.layout.focus_workspace(index)
+        .Send(index) => m.layout.move_to_workspace(index)
+        .CycleWidth => m.layout.cycle_width()
+        .Resize(sign) => m.layout.resize(sign * m.config.layout.resize_step_percent)
+        .ToggleFull => m.layout.toggle_full()
+        .Toggle(mode) => m.toggle(mode)
+        .ScratchpadMark => m.scratchpad_mark()
+        .ScratchpadToggle => m.scratchpad_toggle()
+        .Overview => {
+            if wm.Platform.is_overview_open() {
+                m.close_overview()
+            } else {
+                wm.Platform.open_overview()
+                m.overview_order = wm.Platform.visible_windows()
+                m.overview_chosen = m.layout.focused()
+            }
+            true
+        }
+        .Close => {
+            // Only a window of ours: the desktop can have focus too, and closing that asks to shut Windows
+            // down. While the overview has the keyboard, it's the window highlighted there.
+            let target = if wm.Platform.is_overview_open() { m.layout.focused() } else { wm.Platform.foreground() }
+            if target is .Some(window) && m.layout.contains(window) { wm.Platform.close(window) }
+            false
+        }
+        .LoadSetup(index) => m.load_setup(index)
+        .SaveSetup(_) | .TogglePause | .Quit | .Reload => false
+    }
+}
+
+priv fn Manager.scratchpad_mark(mut m: Manager) -> bool needs { wm.Platform } {
+    let .Some(focused) = m.layout.focused() else { return false }
+    let was_mode = m.layout.mode(focused)
+    let was_topmost = was_mode == .Some(.OnTop) || wm.Platform.topmost(focused)
+    let width = m.layout.width(focused)
+    if width.is_none() && m.config.behavior.remember_widths { width = m.rule_get(focused, m.opening_mode(focused)).width }
+    let .Some(marked) = m.layout.scratchpad_mark(width) else { return false }
+    let window = marked.window
+    if !marked.stashed {
+        // Returning to tiled on the current workspace.
+        m.remember(window)
+        return true
+    }
+    if was_mode == .Some(.OnTop) { wm.Platform.set_topmost(window, false) }
+    if was_mode == .Some(.Tiled) {
+        // Keep a clean floating rect ready for when it is summoned.
+        let _ = wm.Platform.place(window, scratchpad_rect(m.layout.viewport(), wm.Platform.bounds(window), true))
+    }
+    m.refocus_topmost(was_topmost)
+    true
+}
+
+priv fn Manager.scratchpad_toggle(mut m: Manager) -> bool needs { wm.Platform } {
+    let before = m.layout.focused()
+    let .Some(toggled) = m.layout.scratchpad_toggle() else { return false }
+    if toggled.shown {
+        let current = wm.Platform.bounds(toggled.window)
+        let rect = scratchpad_rect(m.layout.viewport(), current, false)
+        if rect != current { let _ = wm.Platform.place(toggled.window, rect) }
+    } else if before == .Some(toggled.window) {
+        m.refocus_topmost(false)
+    }
+    true
+}
+
+pub fn Manager.swipe(mut m: Manager, event: wm.swipe.Event) needs { wm.Platform, std.sys.Stdio } {
+    if m.paused || wm.Platform.is_overview_open() {
+        m.swipe_base = .None
+        return
+    }
+    let viewport = m.layout.viewport()
+    match event {
+        .Start(_) => {
+            let base = m.scene(m.look(), true)
+            let slides = still(base)
+            if !slides.is_empty() { wm.Platform.present(slides, viewport, .None, true) }
+            m.swipe_base = .Some(move base)
+        }
+        .Update { axis, offset } => {
+            let .Some(base) = m.swipe_base.clone() else { return }
+            let slides: Vec<wm.animation.Slide<wm.window.Window>> = []
+            for item in base {
+                if !item.visible && !(axis is .Horizontal && item.active) { continue }
+                let rect = match axis {
+                    .Horizontal => wm.layout.Rect { x: item.rect.x + offset, ..item.rect }
+                    .Vertical => wm.layout.Rect { y: item.rect.y + offset, ..item.rect }
+                }
+                slides.push(wm.animation.Slide { window: item.window, from: rect, to: rect })
+            }
+            if !slides.is_empty() { wm.Platform.present(slides, viewport, .None, true) }
+        }
+        .Commit(direction) => {
+            let base = std.mem.replace(mut m.swipe_base, .None)
+            let (active, focused) = (m.layout.active_workspace().index, m.layout.focused())
+            let _ = m.perform(.Focus(direction))
+            let moved = m.layout.active_workspace().index != active || m.layout.focused() != focused
+            if !moved && base is .Some(scene) { m.cancel_swipe(scene) }
+        }
+        .Cancel => {
+            let base = std.mem.replace(mut m.swipe_base, .None)
+            if base is .Some(scene) { m.cancel_swipe(scene) }
+        }
+    }
+}
+
+/// The pictures of what's on screen, staying where they are.
+priv fn still(scene: Vec<wm.stage.SceneWindow<wm.window.Window>>) -> Vec<wm.animation.Slide<wm.window.Window>> {
+    [wm.animation.Slide { window: item.window, from: item.rect, to: item.rect } for item in scene if item.visible]
+}
+
+priv fn Manager.cancel_swipe(mut m: Manager, base: Vec<wm.stage.SceneWindow<wm.window.Window>>) needs { wm.Platform } {
+    let animations = m.config.animations
+    wm.Platform.present(still(base), m.layout.viewport(), animations.rate(animations.horizontal), false)
+    m.apply()
+}
+
+pub fn Manager.handle(mut m: Manager, event: wm.events.Event) needs { wm.Platform, std.sys.Stdio } {
+    if m.paused { return }
+    let focusing = event is .Focused(_)
+    // An app taking the keyboard as its window opens somewhere else.
+    if event is .Focused(window) && wm.Platform.foreground() == .Some(window) && m.take_quiet(window) {
+        m.apply()
+        if wm.Platform.is_overview_open() { wm.Platform.focus_overview() } else { m.focus_layout() }
+        return
+    }
+    // Brought forward from another workspace, as a link does to the browser: follow it there.
+    if event is .Appeared(window) && m.layout.contains(window) && wm.Platform.foreground() == .Some(window)
+        && m.keyboard() != .Some(window) && !m.is_interim_focus(window) {
+        m.handle(.Focused(window))
+        return
+    }
+    let focused = m.layout.focused()
+    let active = m.layout.active_workspace().index
+    let in_overview = wm.Platform.is_overview_open()
+    // Nothing slides when Windows reports the focus that wm itself just gave.
+    let slides = focusing && !in_overview && m.config.animations.enabled && !(focused is .Some(window) && event == .Focused(window))
+    let seen = if slides { m.look() } else { Seen {} }
+    let before = if slides { m.scene(seen, true) } else { [] }
+    if !m.follow(event, in_overview) { return }
+
+    // A window that opens, closes or is dropped somewhere takes its place at once, so the others stop
+    // moving first.
+    if !focusing && !in_overview { m.settle() }
+    // Windows has already shown a window it brought forward from another workspace, so that switch is made at
+    // once. Within a workspace the strip scrolls to it.
+    if slides {
+        if m.layout.active_workspace().index != active {
+            m.settle()
+        } else if m.layout.focused() != focused {
+            // Following it may have changed the order.
+            seen.z_order = wm.Platform.visible_windows()
+            m.slide(before, seen, .None)
+        }
+    }
+    m.apply()
+    let refocused = m.layout.focused() != focused
+    // When a window goes away Windows activates one of its own choosing, which may be off screen. Ours takes
+    // over.
+    let hushed = if event is .Appeared(window) {
+        wm.Platform.foreground() == .Some(window) && m.quiet_index(window).is_some()
+    } else {
+        false
+    }
+    if refocused && !focusing || hushed { m.focus_layout() }
+    // A hotkey has already logged the focus changes it caused.
+    if refocused || !focusing {
+        m.log(match event {
+            .Appeared(_) => "opened"
+            .Hidden(_) | .MinimizeStarted(_) | .Cloaked(_) => "hidden"
+            .Destroyed(_) => "closed"
+            .Focused(_) => "focused"
+            .Moved(_) => "moved"
+        })
+    }
+}
+
+/// Brings the layout up to date with the event. Returns `false` if that changed nothing.
+priv fn Manager.follow(mut m: Manager, event: wm.events.Event, in_overview: bool) -> bool needs { wm.Platform } {
+    match event {
+        .Appeared(window) => {
+            if !m.layout.contains(window) {
+                let info = wm.Platform.info(window)
+                return wm.Platform.skip(window, info).is_none() && m.adopt(window)
+            }
+            // Windows uncloaks a window that takes the keyboard. One of ours that has since lost it goes back
+            // out of sight.
+            if wm.Platform.is_marked_cloaked(window) && !wm.Platform.cloaked(window) && m.keyboard() != .Some(window) {
+                wm.Platform.record(.UncloakTrap, window.handle, 0)
+                m.apply()
+            }
+            false
+        }
+        // A queued hide can outlive an app showing its existing window again.
+        .Hidden(window) => !wm.Platform.is_visible(window) && m.release(window)
+        .MinimizeStarted(window) => m.release(window)
+        // Our own cloaking lands here too, and so late that the window may be back on screen by now. Only a
+        // window that someone else has cloaked, and that still is, has left.
+        .Cloaked(window) => {
+            if !wm.Platform.is_marked_cloaked(window) && wm.Platform.info(window).cloaked { return m.release(window) }
+            if m.layout.contains(window) { wm.Platform.record(.StaleEvent, window.handle, 1) }
+            false
+        }
+        .Destroyed(window) => {
+            m.untiled.retain { known => known.window != window }
+            m.kinds.retain { known => known.window != window }
+            m.remove_from_layout(window)
+        }
+        // Windows reports each window it passes through on the way to the one that ends up focused; only that
+        // last one matters.
+        .Focused(window) => {
+            if wm.Platform.foreground() != .Some(window) {
+                if m.layout.contains(window) { wm.Platform.record(.StaleEvent, window.handle, 2) }
+                return false
+            }
+            let focused = !m.is_interim_focus(window) && m.layout.focus(window)
+            // Another window taking the keyboard ends the overview, which zooms back out to the desktop as that
+            // window has it.
+            if in_overview {
+                wm.Platform.close_overview(m.layout, m.stacked(m.layout.focused(), wm.Platform.visible_windows()))
+            }
+            if focused && m.layout.mode(window) == .Some(.Tiled) { m.stack_floats_above_tiles() }
+            focused || in_overview
+        }
+        .Moved(window) => {
+            // Forget where it was sent so it snaps back into its column.
+            m.placed.retain { placed => placed.window != window }
+            m.layout.contains(window)
+        }
+    }
+}
+
+/// Prints what just happened, then the focused window and how it's kept.
+pub fn Manager.log(m: Manager, event: str) needs { wm.Platform, std.sys.Stdio } {
+    if m.config.behavior.log_events { m.log_always(event) }
+}
+
+pub fn Manager.log_always(m: Manager, event: str) needs { wm.Platform, std.sys.Stdio } {
+    let wm.layout.Active { index, count } = m.layout.active_workspace()
+    let start = "${wm.text.pad(event, 17)} workspace ${index + 1}/$count "
+    let .Some(window) = m.layout.focused() else {
+        wm.out.line("$start empty")
+        return
+    }
+    let mode = if m.layout.is_scratchpad(window) {
+        "scratchpad"
+    } else {
+        match m.layout.mode(window) {
+            .Some(.Floating) => "floating"
+            .Some(.Sticky) => "sticky"
+            .Some(.OnTop) => "on top"
+            .Some(.Tiled) | .None => "tiled"
+        }
+    }
+    let state = match m.layout.width(window) {
+        .Some(width) => if width.full { "$mode full" } else { "$mode ${width.pixels}px" }
+        .None => mode
+    }
+    let exe = m.exe(window) ?? "?"
+    wm.out.line("$start ${wm.text.pad(state, 13)} $exe  ${wm.text.first(wm.Platform.title(window), 48)}")
+}
+
+priv fn Manager.know(mut m: Manager, window: wm.window.Window, exe: str, class: str) {
+    m.kinds.retain { known => known.window != window }
+    if !exe.is_empty() { m.kinds.push(Kind { window, exe: exe.clone(), class: class.clone() }) }
+}
+
+/// The file name of the window's program, or `None` if it can't be opened.
+priv fn Manager.exe(m: Manager, window: wm.window.Window) -> Option<str> needs { wm.Platform } {
+    for known in m.kinds { if known.window == window { return .Some(known.exe.clone()) } }
+    wm.Platform.exe(window)
+}
+
+priv fn Manager.class(m: Manager, window: wm.window.Window) -> str needs { wm.Platform } {
+    for known in m.kinds { if known.window == window { return known.class.clone() } }
+    wm.Platform.class(window)
+}
+
+priv fn Manager.rule_get(m: Manager, window: wm.window.Window, opening: wm.layout.Mode) -> wm.rules.Rule needs { wm.Platform } {
+    m.rules.get_by(m.exe(window), m.class(window), opening)
+}
+
+priv fn Manager.rule_set(mut m: Manager, window: wm.window.Window, rule: wm.rules.Rule, opening: wm.layout.Mode) needs { wm.Platform } {
+    m.rules.set_by(m.exe(window), m.class(window), rule, opening)
+}
+
+/// Makes the focused column's width the one new windows of its kind open at.
+priv fn Manager.record_width(mut m: Manager) needs { wm.Platform } {
+    if !m.config.behavior.remember_widths { return }
+    let .Some(window) = m.layout.focused() else { return }
+    let opening = m.opening_mode(window)
+    let rule = m.rule_get(window, opening)
+    rule.width = m.layout.width(window)
+    m.rule_set(window, rule, opening)
+}
+
+/// The mode a window opens in when no rule says otherwise: floating if it looks like a dialog, as in niri, or
+/// else tiled.
+priv fn Manager.opening_mode(m: Manager, window: wm.window.Window) -> wm.layout.Mode needs { wm.Platform } {
+    if m.config.behavior.float_dialogs && wm.Platform.info(window).dialog_like() { .Floating } else { .Tiled }
+}
+
+/// Gives keyboard focus to the layout's focused window, or to the desktop on an empty workspace so that no
+/// hidden window keeps it. The overview keeps the keyboard for as long as it's open.
+pub fn Manager.focus_layout(mut m: Manager) needs { wm.Platform } {
+    if wm.Platform.is_overview_open() { return }
+    let target = m.focus_target()
+    let mode = m.layout.mode(target)
+    let floating = mode.is_some() && mode != .Some(.Tiled)
+    m.deferred = wm.Platform.is_covering() || floating && wm.Platform.is_veiled(target)
+    if m.deferred { return }
+    wm.Platform.focus(target)
+    if mode == .Some(.Tiled) { m.stack_floats_above_tiles() }
+}
+
+/// The window that has the keyboard, or is about to, unless that's the overview or the desktop.
+priv fn Manager.keyboard(m: Manager) -> Option<wm.window.Window> needs { wm.Platform } {
+    if wm.Platform.is_overview_open() { .None } else { m.layout.focused() }
+}
+
+/// Cloaking the outgoing window can temporarily give another staged window focus before the destination can
+/// take it.
+priv fn Manager.is_interim_focus(m: Manager, window: wm.window.Window) -> bool needs { wm.Platform } {
+    m.deferred && !wm.Platform.is_overview_open() && m.layout.focused() != .Some(window) && wm.Platform.has_picture(window)
+}
+
+/// The window the keyboard belongs to when the overview doesn't have it.
+pub fn Manager.focus_target(m: Manager) -> wm.window.Window needs { wm.Platform } { m.layout.focused() ?? wm.Platform.desktop() }
+
+/// Starts the overview's way out and hands the keyboard back.
+priv fn Manager.close_overview(mut m: Manager) needs { wm.Platform } {
+    wm.Platform.close_overview(m.layout, m.stacked(m.layout.focused(), m.overview_order))
+    // Sends the window off stage before it takes the keyboard.
+    m.apply()
+    m.focus_layout()
+}
+
+/// Goes to the window or workspace clicked in the overview and closes it.
+pub fn Manager.click(mut m: Manager, x: i32, y: i32) needs { wm.Platform, std.sys.Stdio } {
+    // Still on screen only because it's fading out.
+    if !wm.Platform.is_overview_open() {
+        m.settle()
+        return
+    }
+    let _ = match wm.Platform.overview_target(x, y) {
+        .Some(.Window(window)) => m.layout.focus(window)
+        .Some(.Workspace(index)) => m.layout.focus_workspace(index)
+        .None => false
+    }
+    m.close_overview()
+    m.log("Click")
+}
+
+priv fn Manager.stack_floats_above_tiles(m: Manager) needs { wm.Platform } {
+    if !m.config.behavior.floating_above_tiled || wm.Platform.is_overview_open() || wm.Platform.is_covering() { return }
+    let visible = [item for item in m.layout.placements() if item.visible && !wm.Platform.is_veiled(item.window)]
+    if visible.find_index({ item => item.rect.is_none() }).is_none() { return }
+    // Reordering across the topmost band can change a window's topmost style.
+    visible.retain { item => !wm.Platform.topmost(item.window) }
+    for lowered in tiles_to_lower(visible, wm.Platform.visible_windows()) {
+        wm.Platform.place_behind(lowered.tile, lowered.float)
+    }
+}
+
+priv fn Manager.toggle(mut m: Manager, target: wm.layout.Mode) -> bool needs { wm.Platform } {
+    let .Some(window) = m.layout.focused() else { return false }
+    let .Some(before) = m.layout.mode(window) else { return false }
+    let after = if m.layout.is_scratchpad(window) && target is .Floating { wm.layout.Mode.Tiled } else { before.toggled(target) }
+    let opening = m.opening_mode(window)
+    let rule = m.rule_get(window, opening)
+    let (remember_modes, remember_widths) = (m.config.behavior.remember_modes, m.config.behavior.remember_widths)
+    // Its own width while it's tiled, or else the one its kind last had.
+    let width = m.layout.width(window)
+    if width.is_none() && remember_widths { width = rule.width }
+    m.layout.set_mode(window, after, width)
+    m.changed_mode(window, before, after)
+    if remember_modes { rule.mode = after }
+    if remember_widths { rule.width = width }
+    m.rule_set(window, rule, opening)
+    true
+}
+
+priv fn Manager.changed_mode(mut m: Manager, window: wm.window.Window, before: wm.layout.Mode, after: wm.layout.Mode) needs { wm.Platform } {
+    if before == after { return }
+    if after is .Tiled {
+        m.remember(window)
+    } else if before is .Tiled && m.untiled.find_index({ known => known.window == window }) is .Some(index) {
+        // Never maximized, which would cover everything it floats above.
+        let show = wm.win.SW_SHOWNORMAL.to_u32()
+        wm.Platform.restore(window, wm.window.Snapshot { show, ..m.untiled[index].snapshot })
+    }
+    if (before is .OnTop) != (after is .OnTop) { wm.Platform.set_topmost(window, after is .OnTop) }
+}
+
+priv fn Manager.adopt(mut m: Manager, window: wm.window.Window) -> bool needs { wm.Platform } {
+    let exe = wm.Platform.exe(window) ?? ""
+    let class = wm.Platform.class(window)
+    m.know(window, exe, class)
+    let title = wm.Platform.title(window)
+    let opening = m.opening_mode(window)
+    let learned = m.rule_get(window, opening)
+    // Another window of an app that's open, as a browser opens one, stays on the workspace on screen.
+    let first = !m.is_kind_open(window, exe, class)
+    if !first { learned.workspace = .None }
+    let joining = m.config.resolve_rule(exe, class, title, move learned, opening, m.layout.default_width())
+    let focus = false
+    let item = match m.claim(window, exe, class, title, joining) {
+        .Some(item) => item
+        .None => {
+            let .Some(joins) = joining else { return false }
+            let workspace = m.workspace_index(joins.workspace)
+            focus = joins.focus
+            wm.layout.Arranged {
+                window,
+                mode: joins.rule.mode,
+                width: joins.rule.width,
+                workspace,
+                after: m.layout.column_focus(workspace),
+            }
+        }
+    }
+    if m.untiled.find_index({ known => known.window == window }).is_none() { m.remember(window) }
+    m.layout.arrange([item])
+    if first { m.record_workspace(window) }
+    if focus {
+        let _ = m.layout.focus(window)
+    } else {
+        let now = wm.Platform.now()
+        m.quiet.retain { quiet => now - quiet.since < QUIET }
+        m.quiet.push(Quiet { window, since: now })
+    }
+    if item.mode is .OnTop { wm.Platform.set_topmost(window, true) }
+    true
+}
+
+priv fn Manager.quiet_index(m: Manager, window: wm.window.Window) -> Option<u64> { m.quiet.find_index({ quiet => quiet.window == window }) }
+
+/// Whether the window was placed without focus a moment ago, forgetting it either way.
+priv fn Manager.take_quiet(mut m: Manager, window: wm.window.Window) -> bool needs { wm.Platform } {
+    let .Some(index) = m.quiet_index(window) else { return false }
+    let since = m.quiet[index].since
+    m.quiet.retain { quiet => quiet.window != window }
+    wm.Platform.now() - since < QUIET
+}
+
+priv fn Manager.workspace_index(m: Manager, spot: Option<wm.setups.Spot>) -> u64 {
+    let index: Option<u64> = match spot {
+        .Some(.Name(name)) => m.layout.named(name)
+        .Some(.Number(number)) => .Some(number.to_u64() - 1)
+        .None => .None
+    }
+    index ?? m.layout.active_workspace().index
+}
+
+/// The workspace's number, or `None` for the one on screen.
+priv fn Manager.destination(m: Manager, spot: Option<wm.setups.Spot>) -> Option<u64> {
+    match spot {
+        .Some(.Number(number)) => .Some(number.to_u64())
+        .Some(.Name(name)) => match m.config.workspaces.find_index({ known => known == name }) {
+            .Some(index) => .Some(index + 1)
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// Where the setup being loaded wants the window, if it's one of its apps'.
+priv fn Manager.claim(
+    mut m: Manager,
+    window: wm.window.Window,
+    exe: str,
+    class: str,
+    title: str,
+    joining: Option<wm.config.Joining>,
+) -> Option<wm.layout.Arranged<wm.window.Window>> needs { wm.Platform } {
+    let now = wm.Platform.now()
+    let .Some(loading) = m.loading.clone() else { return .None }
+    if now - loading.since >= LAUNCH_WAIT { return .None }
+    let found: Option<u64> = .None
+    for i in 0..loading.apps.len() {
+        if loading.claimed[i].is_none() && loading.apps[i].matches(exe, class, title) {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(number) = found else { return .None }
+    loading.claimed[number] = .Some(window)
+    let app = loading.apps[number].clone()
+
+    // The setup's other windows on the same workspace, in its order.
+    let destination = m.destination(app.workspace)
+    let after: Option<wm.window.Window> = .None
+    let workspace: Option<u64> = .None
+    for i in 0..loading.apps.len() {
+        if loading.claimed[i] is .Some(mate) && i != number && m.layout.contains(mate) && m.destination(loading.apps[i].workspace) == destination {
+            if i < number && m.layout.mode(mate) == .Some(.Tiled) { after = .Some(mate) }
+            if workspace.is_none() { workspace = m.layout.workspace_of(mate) }
+        }
+    }
+    if after is .Some(mate) { workspace = m.layout.workspace_of(mate) }
+    m.loading = .Some(move loading)
+
+    let mode: Option<wm.layout.Mode> = if app.mode is .Some(given) { given.mode() } else { .None }
+    let width: Option<wm.layout.Width> = .None
+    if joining is .Some(joins) {
+        if mode.is_none() { mode = .Some(joins.rule.mode) }
+        width = joins.rule.width
+    }
+    .Some(wm.layout.Arranged {
+        window,
+        mode: mode ?? .Tiled,
+        width: app.width_from(width, m.layout.default_width()),
+        workspace: workspace ?? m.workspace_index(app.workspace),
+        after,
+    })
+}
+
+priv fn Manager.load_setup(mut m: Manager, index: u64) -> bool needs { wm.Platform, std.sys.Stdio } {
+    if index >= m.config.setups.len() { return false }
+    let name = m.config.setups[index].name.clone()
+    let apps = m.config.setups[index].apps.clone()
+    let claimed: Vec<Option<wm.window.Window>> = Vec.filled(apps.len(), .None)
+    let open = [placement.window for placement in m.layout.placements()]
+    for i in 0..apps.len() {
+        for window in open {
+            if claimed.contains(.Some(window)) { continue }
+            if apps[i].matches(m.exe(window) ?? "", m.class(window), wm.Platform.title(window)) {
+                claimed[i] = .Some(window)
+                break
+            }
+        }
+    }
+
+    let items: Vec<wm.layout.Arranged<wm.window.Window>> = []
+    let modes: Vec<wm.layout.Mode> = []
+    let launches: Vec<wm.background.Launch> = []
+    for i in 0..apps.len() {
+        let app = apps[i]
+        let .Some(window) = claimed[i] else {
+            if app.run is .Some(run) { launches.push(wm.background.Launch { run: run.clone(), args: app.args.clone() }) }
+            continue
+        }
+        let .Some(before) = m.layout.mode(window) else { continue }
+        let width = m.layout.width(window)
+        if width.is_none() { width = m.rule_get(window, m.opening_mode(window)).width }
+        let mode: Option<wm.layout.Mode> = if app.mode is .Some(given) { given.mode() } else { .None }
+        items.push(wm.layout.Arranged {
+            window,
+            mode: mode ?? before,
+            width: app.width_from(width, m.layout.default_width()),
+            workspace: m.workspace_index(app.workspace),
+            after: .None,
+        })
+        modes.push(before)
+    }
+    m.layout.arrange(items)
+    for i in 0..items.len() {
+        m.changed_mode(items[i].window, modes[i], items[i].mode)
+        m.record_workspace(items[i].window)
+    }
+
+    m.log_always("Setup $name: ${items.len()} placed, ${launches.len()} launching")
+    wm.Platform.launch(launches)
+    m.loading = .Some(Loading { apps, claimed, since: wm.Platform.now() })
+    true
+}
+
+priv fn Manager.save_setup(mut m: Manager, index: u64) needs { wm.Platform, std.sys.Stdio } {
+    if index >= m.config.setups.len() { return }
+    let names = m.layout.names()
+    let apps: Vec<wm.setups.App> = []
+    for placement in m.layout.placements() {
+        let window = placement.window
+        if m.layout.is_scratchpad(window) { continue }
+        let .Some(mode) = m.layout.mode(window) else { continue }
+        let .Some(path) = wm.Platform.exe_path(window) else { continue }
+        let app = wm.setups.App {
+            exe: wm.files.name_of(path),
+            class: .Some(m.class(window)),
+            mode: .Some(wm.setups.RuleMode.of(mode)),
+        }
+        if !(mode is .Sticky | .OnTop) {
+            app.workspace = .Some(match names[placement.workspace] {
+                .Some(name) => wm.setups.Spot.Name(name.clone())
+                .None => wm.setups.Spot.Number(placement.workspace.to_u32() + 1)
+            })
+        }
+        // Store apps can't be started from their frame's program.
+        if !std.text.eq_ignore_ascii_case(app.exe, "ApplicationFrameHost.exe") { app.run = .Some(path) }
+        if m.layout.width(window) is .Some(width) {
+            app.width = .Some(width.pixels)
+            app.full_width = .Some(width.full)
+        }
+        apps.push(move app)
+    }
+    let count = apps.len()
+    m.config.setups[index].apps = move apps
+    wm.Platform.save_setups(m.setups_file, wm.setups.render(m.config.setups))
+    m.log_always("Saved setup ${m.config.setups[index].name}: $count windows to ${m.setups_file}")
+}
+
+/// Puts the open windows saved in the last session back as they were kept, including scratchpad windows and
+/// active workspace.
+priv fn Manager.restore(mut m: Manager, open: Vec<wm.window.Window>) -> Vec<wm.window.Window> needs { wm.Platform } {
+    let saved = wm.Platform.load_session()
+    let items: Vec<wm.layout.Arranged<wm.window.Window>> = []
+    let scratchpads: Vec<wm.window.Window> = []
+    for entry in saved.entries {
+        let window = entry.window
+        let .Some(exe) = wm.Platform.exe(window) else { continue }
+        let class = wm.Platform.class(window)
+        m.know(window, exe, class)
+        if !open.contains(window) || !entry.matches(window, exe, class) { continue }
+        // A rule made since may have it ignored.
+        let opening = m.opening_mode(window)
+        let learned = m.rule_get(window, opening)
+        let title = wm.Platform.title(window)
+        if m.config.resolve_rule(exe, class, title, move learned, opening, m.layout.default_width()).is_none() { continue }
+        if entry.scratchpad {
+            scratchpads.push(window)
+        } else {
+            items.push(wm.layout.Arranged {
+                window,
+                mode: entry.mode,
+                width: entry.width,
+                workspace: entry.workspace,
+                after: .None,
+            })
+        }
+    }
+    m.layout.arrange(items)
+    let restored: Vec<wm.window.Window> = []
+    for item in items {
+        m.remember(item.window)
+        if item.mode is .OnTop { wm.Platform.set_topmost(item.window, true) }
+        restored.push(item.window)
+    }
+    for window in scratchpads {
+        m.remember(window)
+        m.layout.add_scratchpad(window)
+        restored.push(window)
+    }
+    if saved.active is .Some(active) && !restored.is_empty() { let _ = m.layout.focus_workspace(active) }
+    restored
+}
+
+/// The layout as `restore` takes it back.
+priv fn Manager.session(m: Manager) -> Vec<wm.session.Entry> needs { wm.Platform } {
+    let entries: Vec<wm.session.Entry> = []
+    for placement in m.layout.placements() {
+        let window = placement.window
+        let .Some(mode) = m.layout.mode(window) else { continue }
+        let .Some(exe) = m.exe(window) else { continue }
+        entries.push(wm.session.Entry {
+            window,
+            mode,
+            scratchpad: m.layout.is_scratchpad(window),
+            // Not the one on screen for windows shown on every one, which would make `arrange` open a
+            // workspace for it.
+            workspace: m.layout.workspace_of(window) ?? 0,
+            exe,
+            class: m.class(window),
+            width: m.layout.width(window),
+        })
+    }
+    entries
+}
+
+priv fn Manager.persist_session(mut m: Manager, always: bool) needs { wm.Platform } {
+    let text = wm.session.render(m.layout.active_workspace().index, m.session())
+    if !always && text == m.last_session { return }
+    wm.Platform.save_session(text)
+    m.last_session = move text
+}
+
+priv fn Manager.record_workspace(mut m: Manager, window: wm.window.Window) needs { wm.Platform } {
+    if !m.config.behavior.remember_workspaces { return }
+    let .Some(index) = m.layout.workspace_of(window) else { return }
+    let opening = m.opening_mode(window)
+    let rule = m.rule_get(window, opening)
+    rule.workspace = m.layout.names().get_cloned(index) ?? .None
+    m.rule_set(window, rule, opening)
+}
+
+priv fn Manager.is_kind_open(m: Manager, window: wm.window.Window, exe: str, class: str) -> bool needs { wm.Platform } {
+    let kind = Option.Some(exe.clone())
+    for placement in m.layout.placements() {
+        let other = placement.window
+        if other != window && m.class(other) == class && m.exe(other) == kind { return true }
+    }
+    false
+}
+
+priv fn Manager.remember(mut m: Manager, window: wm.window.Window) needs { wm.Platform } {
+    let .Some(snapshot) = wm.Platform.snapshot(window) else { return }
+    m.untiled.retain { known => known.window != window }
+    m.untiled.push(Untiled { window, snapshot })
+}
+
+priv fn Manager.release(mut m: Manager, window: wm.window.Window) -> bool needs { wm.Platform } {
+    let removed = m.remove_from_layout(window)
+    if removed && wm.Platform.is_marked_cloaked(window) { let _ = wm.Platform.set_cloak(window, false) }
+    removed
+}
+
+priv fn Manager.remove_from_layout(mut m: Manager, window: wm.window.Window) -> bool needs { wm.Platform } {
+    let was_focused = m.layout.focused() == .Some(window)
+    let was_topmost = m.is_on_top(window)
+    let left = m.layout.left_focus_workspaces(window)
+    if !m.layout.remove(window) { return false }
+    m.overview_order.retain { other => other != window }
+    if was_focused { m.refocus_topmost(was_topmost) }
+    for workspace in left { m.update_left_focus(workspace, was_topmost) }
+    true
+}
+
+priv fn Manager.is_on_top(m: Manager, window: wm.window.Window) -> bool needs { wm.Platform } {
+    m.layout.mode(window) == .Some(.OnTop) || wm.Platform.topmost(window)
+}
+
+priv fn Manager.refocus_topmost(mut m: Manager, was_topmost: bool) needs { wm.Platform } {
+    let visible = [item for item in m.layout.placements() if item.visible]
+    let z_order = if wm.Platform.is_overview_open() { m.overview_order.clone() } else { wm.Platform.visible_windows() }
+    let candidate = m.layout.focused()
+    let next = next_focus(visible, candidate, z_order, was_topmost, m.on_top(visible))
+    if next is .Some(target) && next != candidate { let _ = m.layout.focus(target) }
+}
+
+priv fn Manager.update_left_focus(mut m: Manager, workspace: u64, was_topmost: bool) needs { wm.Platform } {
+    let candidate = m.layout.column_focus(workspace)
+    let visible: Vec<wm.layout.Placement<wm.window.Window>> = []
+    for item in m.layout.placements() {
+        let shows = if item.rect.is_some() {
+            candidate == .Some(item.window)
+        } else {
+            let mode = m.layout.mode(item.window)
+            item.workspace == workspace || mode == .Some(.Sticky) || mode == .Some(.OnTop)
+        }
+        if shows { visible.push(item) }
+    }
+    let next = next_focus(visible, candidate, wm.Platform.visible_windows(), was_topmost, m.on_top(visible))
+    if next is .Some(window) && m.layout.mode(window) == .Some(.Tiled) { next = .None }
+    m.layout.set_left_focus(workspace, next)
+}
+
+priv fn Manager.on_top(m: Manager, items: Vec<wm.layout.Placement<wm.window.Window>>) -> Vec<wm.window.Window> needs { wm.Platform } {
+    [item.window for item in items if m.is_on_top(item.window)]
+}
+
+priv fn Manager.publish(m: Manager) needs { wm.Platform } {
+    let wm.layout.Active { index, count } = m.layout.active_workspace()
+    let counts = m.layout.counts()
+    let state = wm.bar.Snapshot {
+        active: index.to_u32(),
+        workspaces: count.to_u32(),
+        overview: wm.Platform.is_overview_open(),
+        paused: m.paused,
+        tiled: counts.tiled.to_u32(),
+        floating: counts.floating.to_u32(),
+        scratchpad: counts.scratchpad.to_u32(),
+        scratchpad_shown: m.layout.shown_scratchpad().is_some(),
+    }
+    if m.layout.focused() is .Some(window) {
+        state.focused = window.handle
+        state.mode = match m.layout.mode(window) {
+            .None => 0
+            .Some(.Tiled) => 1
+            .Some(.Floating) => 2
+            .Some(.Sticky) => 3
+            .Some(.OnTop) => 4
+        }
+        if m.layout.is_scratchpad(window) { state.mode = 5 }
+    }
+    wm.Platform.publish(state)
+}
+
+/// Makes the desktop match the layout.
+pub fn Manager.apply(mut m: Manager) needs { wm.Platform } {
+    m.publish()
+    // Choosing a window in the view leaves the real ones where they are, so only its picture comes to the
+    // top.
+    if wm.Platform.is_overview_open() {
+        let focused = m.layout.focused()
+        if focused != m.overview_chosen {
+            m.overview_chosen = focused
+            if focused is .Some(window) {
+                let order: Vec<wm.window.Window> = [window]
+                for other in m.overview_order { if other != window { order.push(other) } }
+                m.overview_order = move order
+            }
+        }
+        wm.Platform.show_overview(m.layout, m.stacked(.None, m.overview_order))
+    }
+    // The real windows stay as they are until the pictures cover them; the next frame comes back here then.
+    if wm.Platform.is_covering() { return }
+    if !m.paused { m.persist_session(false) }
+    let before = std.mem.take(mut m.placed)
+    let keyboard = m.keyboard()
+    let holder = wm.Platform.foreground()
+    let screen_height = wm.Platform.screen_height()
+    let revealed = false
+
+    for placement in m.layout.placements() {
+        let window = placement.window
+        let veiled = wm.Platform.is_veiled(window)
+        let waiting = veiled && keyboard == .Some(window)
+        let marked = wm.Platform.is_marked_cloaked(window)
+        // Our mark outlives the cloak when Windows lifts it by itself.
+        let hidden = marked && wm.Platform.cloaked(window)
+        if waiting {
+            // Left to Windows to uncloak once it has the keyboard, which gives it time to get off the screen
+            // first.
+            if marked && !hidden { let _ = cloak(window, false) }
+        } else if !placement.visible || veiled {
+            if !hidden {
+                // Windows shows a cloaked window again while it has the keyboard, so it goes to the desktop until
+                // the layout's focused window takes it.
+                if holder == .Some(window) { wm.Platform.focus(wm.Platform.desktop()) }
+                let _ = cloak(window, true)
+            }
+        } else if marked && cloak(window, false) {
+            revealed = true
+        }
+
+        let .Some(rect) = placement.rect else { continue }
+        let target = rect
+        if waiting {
+            wm.Platform.mark_parked(window, true)
+            target.y += screen_height
+        }
+        let placed = Placed { window, rect: target }
+        if before.contains(placed) || wm.Platform.place(window, target) {
+            m.placed.push(placed)
+            if !waiting && wm.Platform.is_parked(window) { wm.Platform.mark_parked(window, false) }
+        }
+    }
+    // A tile may already have taken focus while the floats were cloaked. Restore their order under the
+    // pictures before the stage clears.
+    if revealed { m.stack_floats_above_tiles() }
+}
+
+priv fn cloak(window: wm.window.Window, cloaked: bool) -> bool needs { wm.Platform } {
+    let done = wm.Platform.set_cloak(window, cloaked)
+    if !done { wm.Platform.record(.CloakFailed, window.handle, if cloaked { 1 } else { 0 }) }
+    done
+}
+
+/// Every placement, bottom-most picture first, stacked as in `z_order` (top first) once `raised` has the
+/// keyboard.
+priv fn Manager.stacked(m: Manager, raised: Option<wm.window.Window>, z_order: Vec<wm.window.Window>) -> Vec<wm.layout.Placement<wm.window.Window>> {
+    let placements = m.layout.placements()
+    stack(mut placements, m.layout, m.config.behavior.floating_above_tiled, raised, z_order)
+    placements
+}
+
+/// Measures the desktop, once for all of an action's pictures.
+priv fn Manager.look(m: Manager) -> Seen needs { wm.Platform } {
+    Seen {
+        z_order: wm.Platform.visible_windows(),
+        frames: [Placed { window: item.window, rect: wm.Platform.bounds(item.window) } for item in m.layout.placements()],
+    }
+}
+
+/// With `shown`, the windows on screen are where they were `seen`, which is where their pictures must first
+/// appear.
+priv fn Manager.scene(m: Manager, seen: Seen, shown: bool) -> Vec<wm.stage.SceneWindow<wm.window.Window>> needs { wm.Platform } {
+    let active = m.layout.active_workspace().index
+    let viewport = m.layout.viewport()
+    let scene: Vec<wm.stage.SceneWindow<wm.window.Window>> = []
+    for item in m.stacked(m.layout.focused(), seen.z_order) {
+        let real = match seen.frames.find_index({ frame => frame.window == item.window }) {
+            .Some(index) => seen.frames[index].rect
+            .None => wm.Platform.bounds(item.window)
+        }
+        // Not one that's minimized, or still on its way back from off stage.
+        let usable = shown && item.visible && real.width > 0 && real.height > 0 && !is_off_stage(real, viewport)
+        scene.push(wm.stage.SceneWindow {
+            window: item.window,
+            rect: if usable { real } else { wm.window.pose(real, item.rect) },
+            visible: item.visible,
+            active: item.workspace == active,
+        })
+    }
+    scene
+}
+
+priv fn Manager.slide(mut m: Manager, before: Vec<wm.stage.SceneWindow<wm.window.Window>>, seen: Seen, vertical: Option<wm.layout.Direction>) needs { wm.Platform } {
+    let animations = m.config.animations
+    let effect = if vertical.is_some() { animations.workspaces } else { animations.horizontal }
+    let rate = animations.rate(effect)
+    if rate.is_none() {
+        m.settle()
+        return
+    }
+    let viewport = m.layout.viewport()
+    let slides = wm.stage.slides(before, m.scene(seen, false), vertical, viewport)
+    // Focus can change without anything having to move.
+    let moves = slides.find_index({ slide => slide.from != slide.to }).is_some()
+    if moves || wm.Platform.is_presenting() { wm.Platform.present(slides, viewport, rate, false) }
+}
+
+/// Ends whatever is moving, with every window where it belongs.
+priv fn Manager.settle(mut m: Manager) needs { wm.Platform } {
+    wm.Platform.settle_presentation()
+    m.apply()
+    if m.deferred { m.focus_layout() }
+}
+
+/// Picks which visible window should take focus when the focused window leaves, without raising a tiled window
+/// above a floating window that sits over it in `z_order` (top first). `on_top` holds the topmost ones.
+priv fn next_focus<W: Copy + Eq + Storable>(
+    visible: [wm.layout.Placement<W>],
+    candidate: Option<W>,
+    z_order: [W],
+    was_topmost: bool,
+    on_top: [W],
+) -> Option<W> {
+    let normal: Vec<wm.layout.Placement<W>> = []
+    let topmost: Vec<wm.layout.Placement<W>> = []
+    for window in z_order {
+        for item in visible {
+            if item.window != window { continue }
+            if on_top.find_index({ top => top == window }).is_some() { topmost.push(item.clone()) } else { normal.push(item.clone()) }
+            break
+        }
+    }
+    let band = if was_topmost && !topmost.is_empty() || normal.is_empty() { move topmost } else { move normal }
+    if candidate is .Some(chosen) {
+        // Above every floating window, or not there while nothing floats.
+        let covered = false
+        for item in band {
+            if item.window == chosen { break }
+            if item.rect.is_none() { covered = true }
+        }
+        if !covered { return .Some(chosen.clone()) }
+    }
+    if band.is_empty() { candidate.clone() } else { .Some(band[0].window.clone()) }
+}
+
+/// A tile to put behind a floating window.
+@derive(Copy, Eq, Show)
+priv struct Lowered<W> {
+    tile: W
+    float: W
+}
+
+/// Bringing a tile forward can leave a floating window below it. These are the tiles to put behind the lowest
+/// visible one instead, which keeps the keyboard where it is, from the bottom so that they keep their order.
+priv fn tiles_to_lower<W: Copy + Eq + Storable>(visible: [wm.layout.Placement<W>], z_order: [W]) -> Vec<Lowered<W>> {
+    let lowest: Option<W> = .None
+    let lowered: Vec<Lowered<W>> = []
+    for i in 0..z_order.len {
+        let window = z_order[z_order.len - 1 - i].clone()
+        for item in visible {
+            if item.window != window { continue }
+            if item.rect.is_none() {
+                if lowest.is_none() { lowest = .Some(window.clone()) }
+            } else if lowest is .Some(float) {
+                lowered.push(Lowered { tile: window.clone(), float: float.clone() })
+            }
+            break
+        }
+    }
+    lowered
+}
+
+/// Sorts bottom-most picture first. Cloaked windows keep their place in the system z-order.
+priv fn stack<W: Copy + Eq + Storable>(
+    mut placements: Vec<wm.layout.Placement<W>>,
+    layout: wm.layout.Workspaces<W>,
+    floating_above_tiled: bool,
+    raised: Option<W>,
+    z_order: [W],
+) {
+    placements.sort_by_key { item =>
+        let height: u64 = 0
+        for i in 0..z_order.len {
+            if z_order[i] == item.window {
+                height = z_order.len - i
+                break
+            }
+        }
+        if raised == .Some(item.window.clone()) { height += RAISED }
+        if floating_above_tiled && item.rect.is_none() { height += FLOATING }
+        if layout.mode(item.window) == .Some(.OnTop) { height += ON_TOP }
+        height
+    }
+}
+
+// Each outweighs everything below it.
+priv const RAISED: u64 = 1_000_000
+priv const FLOATING: u64 = 10_000_000
+priv const ON_TOP: u64 = 100_000_000
+
+/// Centers a scratchpad window in `viewport`. When `force_default_size` is set (or the window has no valid
+/// smaller floating size), sizes it to 3/4 of the viewport so previously tiled windows summon cleanly.
+priv fn scratchpad_rect(viewport: wm.layout.Rect, current: wm.layout.Rect, force_default_size: bool) -> wm.layout.Rect {
+    let most_width = std.num.max(viewport.width * 9 / 10, 200)
+    let most_height = std.num.max(viewport.height * 9 / 10, 200)
+    let fits = current.width > 100 && current.height > 100 && current.width <= most_width && current.height <= most_height
+    let width = std.num.max(viewport.width * 3 / 4, 200)
+    let height = std.num.max(viewport.height * 3 / 4, 200)
+    if fits && !force_default_size {
+        width = current.width
+        height = current.height
+    }
+    wm.layout.Rect {
+        x: viewport.x + (viewport.width - width) / 2,
+        y: viewport.y + (viewport.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+/// Whether a window whose frame is `bounds` is still waiting off stage.
+pub fn is_off_stage(bounds: wm.layout.Rect, viewport: wm.layout.Rect) -> bool { bounds.y >= viewport.y + viewport.height }

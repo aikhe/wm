@@ -1,0 +1,515 @@
+/// The bar's window: what it shows, how it's drawn, and what a click on it does.
+namespace wm.panel.view
+
+// What the bar posts to its own window.
+pub const SYSTEM_CHANGED: u32 = wm.win.WM_APP + 12
+priv const APPBAR_CALLBACK: u32 = wm.win.WM_APP + 13
+pub const FULLSCREEN_CHANGED: u32 = wm.win.WM_APP + 14
+
+pub const CLOCK_TIMER: u64 = 1
+pub const RELOAD_TIMER: u64 = 2
+pub const CPU_TIMER: u64 = 3
+pub const MEMORY_TIMER: u64 = 4
+
+pub const DESTROYED: u32 = 0x8001
+pub const NAME_CHANGED: u32 = 0x800c
+
+/// Windows calls this for messages that don't wait in the queue, and for those the loop passes on.
+@c_fn("wm_panel")
+pub fn procedure(hwnd: u64, message: u32, wparam: u64, lparam: i64) -> i64 {
+    provide { wm.Win } {
+        // Every paint covers the whole window.
+        if message == wm.win.WM_ERASEBKGND { return 1 }
+        let no_activate: i64 = 3
+        if message == wm.win.WM_MOUSEACTIVATE { return no_activate }
+        // These can arrive in the middle of anything, so the loop acts on them later.
+        if message == wm.win.WM_DISPLAYCHANGE || message == wm.win.WM_DPICHANGED || message == wm.win.WM_SETTINGCHANGE
+            || message == wm.win.WM_TIMECHANGE {
+            let _ = wm.Win.post_message(hwnd, SYSTEM_CHANGED, 0, 0)
+            return 0
+        }
+        let fullscreen_app: u64 = 2
+        if message == APPBAR_CALLBACK && wparam == fullscreen_app {
+            let _ = wm.Win.post_message(hwnd, FULLSCREEN_CHANGED, 0, lparam)
+            return 0
+        }
+        if message == wm.win.WM_DESTROY {
+            wm.Win.quit(0)
+            return 0
+        }
+        wm.Win.default_proc(hwnd, message, wparam, lparam)
+    }
+}
+
+/// Adds the window to the shell's appbars or takes it away. It never reserves space; this only makes the
+/// shell say when a fullscreen app opens or closes.
+priv fn appbar(message: u32, window: wm.window.Window) needs { wm.Win } {
+    let data = wm.win.AppBar { hwnd: window.handle, message: APPBAR_CALLBACK }
+    let _ = wm.Win.appbar(message, mut data)
+}
+
+/// Reports one kind of event about a window's thread to the loop, as a `wm.events.MESSAGE`. Zero when the
+/// window is gone or Windows refuses.
+priv fn watch(event: u32, window: wm.window.Window) -> u64 needs { wm.Win, std.sys.Stdio } {
+    let process: u32 = 0
+    let thread = wm.Win.owner_of(window.handle, mut process)
+    if process == 0 || thread == 0 { return 0 }
+    let hook = wm.Win.hook(event, event, 0, wm.Win.forward(), process, thread, 0)
+    if hook == 0 { std.sys.Stdio.eprintln("Couldn't watch window changes: ${wm.win.last_reason()}") }
+    hook
+}
+
+priv fn unwatch(mut hook: u64) needs { wm.Win } {
+    if hook != 0 { let _ = wm.Win.unhook(hook) }
+    hook = 0
+}
+
+/// A picture the size of the bar, drawn on before it's copied to the screen.
+pub struct Buffer {
+    pub dc: u64
+    priv bitmap: u64
+    priv original: u64
+    pub width: i32
+    pub height: i32
+}
+
+pub fn Buffer.new(width: i32, height: i32) -> Buffer needs { wm.Win } fails { wm.Invalid } {
+    let screen = wm.Win.window_dc(0)
+    let dc = wm.Win.create_dc(screen)
+    let bitmap = wm.Win.compatible_bitmap(screen, width, height)
+    let _ = wm.Win.release_dc(0, screen)
+    if dc == 0 || bitmap == 0 {
+        let _ = wm.Win.delete_dc(dc)
+        let _ = wm.Win.delete_object(bitmap)
+        fail wm.Invalid { message: "couldn't create the bar's picture" }
+    }
+    Buffer { dc, bitmap, original: wm.Win.select(dc, bitmap), width, height }
+}
+
+pub fn Buffer.close(b: Buffer) needs { wm.Win } {
+    let _ = wm.Win.select(b.dc, b.original)
+    let _ = wm.Win.delete_object(b.bitmap)
+    let _ = wm.Win.delete_dc(b.dc)
+}
+
+/// Something that can be clicked, as it was drawn at `revision`.
+@derive(Copy, Eq, Show)
+pub struct Hit {
+    pub area: wm.layout.Rect
+    pub command: wm.bar.Command
+    pub revision: u64
+}
+
+pub struct View {
+    pub window: wm.window.Window
+    pub config: wm.panel.config.Config
+    priv fonts: wm.panel.fonts.Fonts
+    pub buffer: Buffer
+    pub client: Option<wm.bar.Client> = .None
+    priv host_hook: u64 = 0
+    priv title_hook: u64 = 0
+    pub state: wm.bar.Snapshot = wm.bar.Snapshot {}
+    /// Zero while wm isn't running.
+    pub revision: u64 = 0
+    /// The window whose title is shown, or zero.
+    pub title_window: u64 = 0
+    pub title: str = ""
+    pub clock: str = ""
+    priv sampler: wm.panel.stats.Sampler
+    pub cpu: str = ""
+    pub memory: str = ""
+    pub hits: Vec<Hit> = []
+    /// A fullscreen app is open, so the bar is behind everything instead of on top.
+    priv fullscreen: bool = false
+}
+
+priv fn check_fits(config: wm.panel.config.Config, area: wm.layout.Rect) fails { wm.Invalid } {
+    if area.width <= 2 * config.bar.padding || area.height < config.bar.height {
+        fail wm.Invalid { message: "bar height/padding do not fit the primary monitor's work area" }
+    }
+}
+
+/// A view that only draws, on a picture `width` wide. It has no window.
+pub fn View.offscreen(move config: wm.panel.config.Config, width: i32) -> View needs { wm.Win, std.sys.Stdio } fails { wm.Invalid } {
+    let fonts = wm.panel.fonts.Fonts.new(config.theme)?
+    let buffer = Buffer.new(width, config.bar.height) catch {
+        wm.Invalid { message } => {
+            fonts.close()
+            fail wm.Invalid { message }
+        }
+    }
+    View { window: wm.window.Window { handle: 0 }, config, fonts, buffer, sampler: wm.panel.stats.Sampler.new() }
+}
+
+/// Shows the bar along the top of the primary monitor.
+pub fn View.new(move config: wm.panel.config.Config) -> View needs { wm.Win, std.Unsafe, std.sys.Stdio } fails { wm.Invalid } {
+    if wm.Win.find_window(wm.win.wide(wm.bar.BAR_CLASS), 0) != 0 {
+        fail wm.Invalid { message: "wm-bar is already running in this session" }
+    }
+    let area = wm.platform.work_area()?
+    check_fits(config, area)?
+    let view = View.offscreen(move config, area.width)?
+    wm.win.register(wm.bar.BAR_CLASS, wm.win.Class { procedure: wm.Win.panel().raw() })?
+    let ex = wm.win.WS_EX_TOOLWINDOW | wm.win.WS_EX_NOACTIVATE | wm.win.WS_EX_TOPMOST
+    view.window = wm.win.create(wm.bar.BAR_CLASS, "wm-bar", ex, wm.layout.Rect { height: view.config.bar.height, ..area }, 0)?
+    let add: u32 = 0
+    appbar(add, view.window)
+    view.connect()
+    view.update_clock()
+    view.start_gauges()
+    let _ = wm.Win.show(view.window.handle, wm.win.SW_SHOWNOACTIVATE)
+    view
+}
+
+pub fn View.close(mut v: View) needs { wm.Win, std.Unsafe } {
+    v.disconnect()
+    unwatch(mut v.title_hook)
+    if v.window.handle != 0 {
+        let remove: u32 = 1
+        appbar(remove, v.window)
+        let _ = wm.Win.destroy_window(v.window.handle)
+    }
+    v.buffer.close()
+    v.fonts.close()
+}
+
+/// Where the bar goes in the z-order.
+priv fn View.layer(v: View) -> u64 { if v.fullscreen { wm.win.HWND_BOTTOM } else { wm.win.HWND_TOPMOST } }
+
+pub fn View.set_fullscreen(mut v: View, fullscreen: bool) needs { wm.Win } {
+    v.fullscreen = fullscreen
+    let _ = wm.Win.set_position(v.window.handle, v.layer(), 0, 0, 0, 0, wm.win.SWP_NOMOVE | wm.win.SWP_NOSIZE | wm.win.SWP_NOACTIVATE)
+}
+
+priv fn View.invalidate(v: View) needs { wm.Win } { if v.window.handle != 0 { let _ = wm.Win.invalidate(v.window.handle, 0, 0) } }
+
+priv fn View.disconnect(mut v: View) needs { wm.Win, std.Unsafe } {
+    unwatch(mut v.host_hook)
+    if v.client is .Some(client) { client.close() }
+    v.client = .None
+}
+
+/// Connects to the wm that's running now, if any.
+pub fn View.connect(mut v: View) needs { wm.Win, std.Unsafe, std.sys.Stdio } {
+    v.disconnect()
+    if wm.bar.find_host() is .Some(host) {
+        try {
+            v.client = .Some(wm.bar.Client.connect(host, v.window)?)
+            v.host_hook = watch(DESTROYED, host)
+        } catch { wm.Invalid { message } => std.sys.Stdio.eprintln("Couldn't connect to wm: $message") }
+    }
+    v.state = wm.bar.Snapshot {}
+    v.revision = 0
+    v.update_state(false)
+}
+
+/// The window of the wm that the bar is connected to, or zero.
+pub fn View.host(v: View) -> u64 { if v.client is .Some(client) { client.host.handle } else { 0 } }
+
+pub fn View.update_state(mut v: View, acknowledge: bool) needs { wm.Win, std.Unsafe, std.sys.Stdio } {
+    if v.client is .Some(client) {
+        if client.read() is .Some(reading) {
+            v.revision = reading.revision
+            v.state = reading.state
+        }
+        if acknowledge { client.acknowledge(v.window, v.revision) }
+    }
+    v.track_title()
+    v.invalidate()
+}
+
+priv fn View.track_title(mut v: View) needs { wm.Win, std.sys.Stdio } {
+    let target = if v.config.has(.Title) { v.state.focused } else { 0 }
+    if target != v.title_window {
+        unwatch(mut v.title_hook)
+        v.title_window = target
+        if target != 0 { v.title_hook = watch(NAME_CHANGED, wm.window.Window { handle: target }) }
+    }
+    v.update_title()
+}
+
+pub fn View.update_title(mut v: View) needs { wm.Win } {
+    let title = if v.revision == 0 {
+        "wm is not running"
+    } else if v.title_window == 0 {
+        "Empty workspace"
+    } else {
+        // Windows keeps a copy of other apps' titles, so this doesn't wait for the app.
+        let buffer: Vec<u16> = Vec.filled(4096, 0)
+        let length = wm.Win.title(v.title_window, mut buffer, 4096)
+        wm.win.narrow(buffer, std.num.max(length, 0).to_u64())
+    }
+    if title != v.title {
+        v.title = title
+        v.invalidate()
+    }
+}
+
+priv fn View.arm(v: View, timer: u64, ms: u32) needs { wm.Win, std.sys.Stdio } {
+    if wm.Win.set_timer(v.window.handle, timer, ms, 0) == 0 { std.sys.Stdio.eprintln("Couldn't set a timer: ${wm.win.last_reason()}") }
+}
+
+/// Shows the time and sets the timer for the next minute.
+pub fn View.update_clock(mut v: View) needs { wm.Win, std.sys.Stdio } {
+    let _ = wm.Win.kill_timer(v.window.handle, CLOCK_TIMER)
+    if !v.config.has(.Clock) { return }
+    let time = wm.win.LocalTime {}
+    wm.Win.local_time(mut time)
+    let text = wm.panel.config.clock_text(v.config.clock_format, time)
+    if text != v.clock {
+        v.clock = text
+        v.invalidate()
+    }
+    v.arm(CLOCK_TIMER, 60000 - time.second.to_u32() * 1000 - time.ms.to_u32())
+}
+
+/// Measures what's shown and sets the timers to do it again. Nothing is measured for a hidden module.
+priv fn View.start_gauges(mut v: View) needs { wm.Win, std.sys.Stdio } {
+    for timer in [CPU_TIMER, MEMORY_TIMER] { let _ = wm.Win.kill_timer(v.window.handle, timer) }
+    if v.config.has(.Cpu) {
+        v.update_cpu()
+        v.arm(CPU_TIMER, v.config.cpu.update_interval_ms)
+    } else {
+        v.sampler = wm.panel.stats.Sampler.new()
+    }
+    if v.config.has(.Memory) {
+        v.update_memory()
+        v.arm(MEMORY_TIMER, v.config.memory.update_interval_ms)
+    }
+}
+
+pub fn View.update_cpu(mut v: View) needs { wm.Win } {
+    let percent = match v.sampler.sample() {
+        .Some(percent) => "$percent"
+        .None => "--"
+    }
+    let text = v.config.cpu.format.replace("{percent}", percent)
+    if text != v.cpu {
+        v.cpu = text
+        v.invalidate()
+    }
+}
+
+pub fn View.update_memory(mut v: View) needs { wm.Win } {
+    let text = match wm.panel.stats.Memory.read() {
+        .Some(memory) => memory.format(v.config.memory.format)
+        .None => "--"
+    }
+    if text != v.memory {
+        v.memory = text
+        v.invalidate()
+    }
+}
+
+/// Moves the window to the top of `area`.
+priv fn View.place(v: View, area: wm.layout.Rect, height: i32) needs { wm.Win } fails { wm.Invalid } {
+    if wm.Win.set_position(v.window.handle, v.layer(), area.x, area.y, area.width, height, wm.win.SWP_NOACTIVATE) == 0 {
+        fail wm.Invalid { message: wm.win.last_reason() }
+    }
+}
+
+/// Uses new settings, or keeps the ones before if any part of them can't be used.
+pub fn View.apply(mut v: View, move config: wm.panel.config.Config) needs { wm.Win, std.sys.Stdio } fails { wm.Invalid } {
+    let area = wm.platform.work_area()?
+    check_fits(config, area)?
+    let height = config.bar.height
+    let View { config: next, fonts, buffer, .. } = View.offscreen(move config, area.width)?
+    v.place(area, height) catch {
+        wm.Invalid { message } => {
+            fonts.close()
+            buffer.close()
+            fail wm.Invalid { message }
+        }
+    }
+    v.buffer.close()
+    v.fonts.close()
+    let resized = height != v.config.bar.height
+    v.config = move next
+    v.fonts = move fonts
+    v.buffer = move buffer
+    v.track_title()
+    v.update_clock()
+    v.start_gauges()
+    v.invalidate()
+    if resized { wm.out.line("Bar height is ${height}px; set wm's layout.reserved_top to match.") }
+}
+
+/// Fits the bar to the screen as it is now.
+pub fn View.reposition(mut v: View) needs { wm.Win } fails { wm.Invalid } {
+    let area = wm.platform.work_area()?
+    check_fits(v.config, area)?
+    let buffer = Buffer.new(area.width, v.config.bar.height)?
+    v.place(area, v.config.bar.height) catch {
+        wm.Invalid { message } => {
+            buffer.close()
+            fail wm.Invalid { message }
+        }
+    }
+    v.buffer.close()
+    v.buffer = move buffer
+    v.invalidate()
+}
+
+fn View.text(v: View, module: wm.panel.config.Module) -> str {
+    match module {
+        .Title => v.title.clone()
+        .Clock => v.clock.clone()
+        .Cpu => v.cpu.clone()
+        .Memory => v.memory.clone()
+        .Workspaces => ""
+        .Mode => {
+            if v.revision == 0 { return "Offline" }
+            if v.state.paused { return "Paused" }
+            if v.state.overview { return "Overview" }
+            match v.state.mode {
+                1 => "Tiled"
+                2 => "Floating"
+                3 => "Sticky"
+                4 => "On top"
+                5 => "Scratch"
+                _ => "Empty"
+            }
+        }
+    }
+}
+
+priv fn View.icon(v: View, module: wm.panel.config.Module) -> str {
+    match module {
+        .Cpu => v.config.cpu.icon.clone()
+        .Memory => v.config.memory.icon.clone()
+        _ => ""
+    }
+}
+
+/// The natural width of a module, with the text font selected.
+priv fn View.width(v: View, module: wm.panel.config.Module, workspaces: u32) -> i32 needs { wm.Win } {
+    let (dc, bar) = (v.buffer.dc, v.config.bar)
+    if module == .Workspaces { return workspaces.to_i32() * bar.workspace_width }
+    let width = measure(dc, v.text(module))
+    // Leaves room for 100% so that the modules beside it stay put.
+    if module == .Cpu { width = std.num.max(width, measure(dc, v.config.cpu.format.replace("{percent}", "100"))) }
+    if module == .Title { width = std.num.min(width, bar.title_max_width) }
+    let icon = v.icon(module)
+    if !icon.is_empty() {
+        let previous = wm.Win.select(dc, v.fonts.icons)
+        width += measure(dc, icon) + bar.icon_gap
+        let _ = wm.Win.select(dc, previous)
+    }
+    width + bar.widget_padding * 2
+}
+
+priv fn View.items(v: View, modules: Vec<wm.panel.config.Module>, workspaces: u32) -> Vec<wm.panel.layout.Item> needs { wm.Win } {
+    [wm.panel.layout.Item { module, width: v.width(module, workspaces) } for module in modules]
+}
+
+/// Draws the bar on its picture and notes what can be clicked where.
+pub fn View.render(mut v: View) needs { wm.Win } {
+    let (dc, bar, colors) = (v.buffer.dc, v.config.bar, v.config.colors)
+    let (width, height) = (v.buffer.width, v.buffer.height)
+    let transparent: i32 = 1
+    let original = wm.Win.select(dc, v.fonts.text)
+    let _ = wm.Win.set_back_mode(dc, transparent)
+    wm.win.fill(dc, wm.layout.Rect { x: 0, y: 0, width, height }, colors.background)
+    let page = wm.panel.layout.workspace_page(v.state.active, v.state.workspaces, bar.max_workspaces)
+    let cells = wm.panel.layout.arrange(
+        v.items(v.config.left, page.count),
+        v.items(v.config.center, page.count),
+        v.items(v.config.right, page.count),
+        width,
+        bar.padding,
+        bar.gap,
+    )
+    v.hits = []
+    for cell in cells {
+        let area = wm.layout.Rect { x: cell.x, y: 0, width: cell.width, height }
+        if cell.module == .Workspaces {
+            for position in 0..page.count {
+                let x = area.x + position.to_i32() * bar.workspace_width
+                let button = wm.layout.Rect {
+                    x,
+                    y: bar.workspace_inset,
+                    width: std.num.min(bar.workspace_width, area.x + area.width - x),
+                    height: height - 2 * bar.workspace_inset,
+                }
+                if button.width <= 0 { break }
+                let index = page.first + position
+                let active = v.revision != 0 && index == v.state.active
+                if active { wm.win.fill(dc, button, colors.active_background) }
+                let previous = wm.Win.select(dc, v.fonts.workspace)
+                draw(dc, "${index + 1}", button, if active { colors.active_foreground } else { colors.muted })
+                let _ = wm.Win.select(dc, previous)
+                v.hits.push(Hit { area: button, command: .Workspace(index.to_u64()), revision: v.revision })
+            }
+        } else {
+            v.draw_module(cell.module, area)
+            if cell.module == .Title || cell.module == .Mode {
+                v.hits.push(Hit { area, command: .Overview, revision: v.revision })
+            }
+        }
+    }
+    let _ = wm.Win.select(dc, original)
+}
+
+priv fn View.draw_module(v: View, module: wm.panel.config.Module, area: wm.layout.Rect) needs { wm.Win } {
+    let (dc, color) = (v.buffer.dc, v.config.colors.foreground)
+    let padding = std.num.min(v.config.bar.widget_padding, area.width / 2)
+    let left = area.x + padding
+    let right = area.x + area.width - padding
+    let icon = v.icon(module)
+    if left < right && !icon.is_empty() {
+        let previous = wm.Win.select(dc, v.fonts.icons)
+        let end = std.num.min(left + measure(dc, icon), right)
+        draw(dc, icon, wm.layout.Rect { x: left, width: end - left, ..area }, color)
+        let _ = wm.Win.select(dc, previous)
+        left = end + v.config.bar.icon_gap
+    }
+    if left < right { draw(dc, v.text(module), wm.layout.Rect { x: left, width: right - left, ..area }, color) }
+}
+
+/// Draws the bar on the screen. Call it when Windows asks for that.
+pub fn View.paint(mut v: View) needs { wm.Win } {
+    v.render()
+    let copy: u32 = 0x00cc_0020
+    let paint = wm.win.Paint {}
+    let dc = wm.Win.begin_paint(v.window.handle, mut paint)
+    let _ = wm.Win.copy_pixels(dc, 0, 0, v.buffer.width, v.buffer.height, v.buffer.dc, 0, 0, copy)
+    let _ = wm.Win.end_paint(v.window.handle, paint)
+}
+
+fn View.hit(v: View, x: i32, y: i32) -> Option<Hit> {
+    for hit in v.hits { if hit.area.contains(x, y) { return .Some(hit) } }
+    .None
+}
+
+pub fn View.click(v: View, x: i32, y: i32) needs { wm.Win } {
+    if v.client is .Some(client) && v.hit(x, y) is .Some(hit) { client.command(hit.command, hit.revision) }
+}
+
+/// Turning the wheel over the workspaces goes to the one above or below.
+pub fn View.scroll(v: View, x: i32, y: i32, up: bool) needs { wm.Win } {
+    let .Some(client) = v.client else { return }
+    let .Some(hit) = v.hit(x, y) else { return }
+    if !(hit.command is .Workspace(_)) { return }
+    let active = v.state.active
+    let target = if up { std.num.max(active, 1) - 1 } else { std.num.min(active + 1, std.num.max(v.state.workspaces, 1) - 1) }
+    client.command(.Workspace(target.to_u64()), v.revision)
+}
+
+priv fn measure(dc: u64, text: str) -> i32 needs { wm.Win } {
+    let units = wm.win.wide(text)
+    let size = wm.win.Point {}
+    let _ = wm.Win.text_size(dc, units, (units.len() - 1).to_i32(), mut size)
+    size.x
+}
+
+/// Draws one centered line, ending in dots if it's too long.
+priv fn draw(dc: u64, text: str, area: wm.layout.Rect, color: u32) needs { wm.Win } {
+    let centered: u32 = 0x1 | 0x4
+    let one_line: u32 = 0x20
+    let ampersands_as_they_are: u32 = 0x800
+    let end_in_dots: u32 = 0x8000
+    let units = wm.win.wide(text)
+    let bounds = wm.win.Bounds.of(area)
+    let _ = wm.Win.set_text_color(dc, color)
+    let _ = wm.Win.draw_text_in(dc, units, (units.len() - 1).to_i32(), mut bounds, centered | one_line | ampersands_as_they_are | end_in_dots)
+}

@@ -1,0 +1,415 @@
+/// Where windows are shown while they move: a see-through surface above the desktop holding a live
+/// picture of each one.
+///
+/// Other apps' windows can't be moved smoothly, so their pictures move instead. The pictures first
+/// appear exactly over the real windows, the real ones are then cloaked and put in their final places
+/// at once, and when the pictures come to rest the real ones are shown beneath them before the pictures
+/// go. Two copies of a window in one spot look like one, so neither swap can be seen, and nothing but
+/// the windows is ever drawn: the wallpaper stays as it is and clicks pass through.
+///
+/// The one thing drawn besides is the ring round a chosen picture, the overview's highlight. It has to
+/// lie above the pictures and move with one, so it's made of pictures too: four of a small window
+/// filled with its colour, stretched along the edges.
+namespace wm.stage
+
+/// A window as one arrangement of the desktop has it.
+@derive(Copy, Eq, Show)
+pub struct SceneWindow<W> {
+    pub window: W
+    pub rect: wm.layout.Rect
+    pub visible: bool
+    /// On the workspace that's on screen, in view or scrolled out of it.
+    pub active: bool
+}
+
+/// The slides that turn one arrangement of the desktop into the next, in `after`'s order. With
+/// `vertical`, workspaces pass like pages one viewport apart and the windows on both stay put.
+/// Otherwise the columns of the strip scroll, and one coming into view starts where it sat off screen.
+pub fn slides<W: Copy + Eq + Storable>(
+    before: [SceneWindow<W>],
+    after: [SceneWindow<W>],
+    vertical: Option<wm.layout.Direction>,
+    viewport: wm.layout.Rect,
+) -> Vec<wm.animation.Slide<W>> {
+    let shift: i32 = match vertical {
+        .Some(.Up) => -viewport.height
+        .Some(.Down) => viewport.height
+        _ => 0
+    }
+    let slides: Vec<wm.animation.Slide<W>> = []
+    for new in after {
+        let old = find(before, new.window)
+        if ends(old, .Some(new.clone()), shift, viewport) is .Some(way) {
+            slides.push(wm.animation.Slide { window: new.window.clone(), from: way.from, to: way.to })
+        }
+    }
+    for old in before {
+        if find(after, old.window).is_some() { continue }
+        if ends(.Some(old.clone()), .None, shift, viewport) is .Some(way) {
+            slides.push(wm.animation.Slide { window: old.window.clone(), from: way.from, to: way.to })
+        }
+    }
+    slides
+}
+
+@derive(Copy)
+priv struct Way {
+    from: wm.layout.Rect
+    to: wm.layout.Rect
+}
+
+priv fn find<W: Copy + Eq + Storable>(scene: [SceneWindow<W>], window: W) -> Option<SceneWindow<W>> {
+    for item in scene { if item.window == window { return .Some(item.clone()) } }
+    .None
+}
+
+priv fn ends<W: Copy + Eq + Storable>(old: Option<SceneWindow<W>>, new: Option<SceneWindow<W>>, shift: i32, viewport: wm.layout.Rect) -> Option<Way> {
+    if old is .Some(a) && new is .Some(b) && shift == 0 && a.active && b.active && passes(a.rect, b.rect, viewport) {
+        return .Some(Way { from: a.rect, to: b.rect })
+    }
+    let from: Option<wm.layout.Rect> = if old is .Some(a) && a.visible { .Some(a.rect) } else { .None }
+    let to: Option<wm.layout.Rect> = if new is .Some(b) && b.visible { .Some(b.rect) } else { .None }
+    match (from, to) {
+        (.Some(from), .Some(to)) => .Some(Way { from, to })
+        (.None, .Some(to)) => .Some(Way { from: lowered(to, shift), to })
+        (.Some(from), .None) => if shift == 0 { .None } else { .Some(Way { from, to: lowered(from, -shift) }) }
+        (.None, .None) => .None
+    }
+}
+
+priv fn lowered(rect: wm.layout.Rect, by: i32) -> wm.layout.Rect { wm.layout.Rect { y: rect.y + by, ..rect } }
+
+/// A wrap or a long scroll carries columns through the viewport that aren't in view at either end.
+priv fn passes(old: wm.layout.Rect, new: wm.layout.Rect, viewport: wm.layout.Rect) -> bool {
+    std.num.min(old.x, new.x) < viewport.x + viewport.width
+        && std.num.max(old.x + old.width, new.x + new.width) > viewport.x
+}
+
+@derive(Copy)
+priv enum Phase {
+    Idle
+    /// The pictures are submitted over the real windows, which stay as they are until the compositor
+    /// has `shown` them.
+    Cover { shown: bool }
+    /// The pictures stand in for the real windows, which are cloaked.
+    Live
+    /// The real windows are coming back. The pictures stay over them for `frames` more once they've all
+    /// landed, until the compositor is certain to be showing both, and wait at most `patience` frames
+    /// for that.
+    Uncover { frames: u32, patience: u32 }
+}
+
+/// The start of the last phase: two frames, after waiting up to half a second for a window whose app is
+/// slow to move it back.
+priv const UNCOVER: Phase = Phase.Uncover { frames: 2, patience: 30 }
+
+/// A coloured border drawn round one window's picture, above all of them.
+@derive(Copy, Eq, Show)
+pub struct Ring {
+    pub window: wm.window.Window
+    pub color: u32
+    pub width: i32
+}
+
+/// The side, in pixels, of the window the ring's colour is taken from. Windows gives an empty picture of
+/// a window much smaller.
+priv const SWATCH: i32 = 64
+
+pub struct Stage {
+    priv window: wm.window.Window
+    /// Filled with the ring's colour and never seen itself.
+    priv swatch: wm.window.Window
+    priv ring: Option<Ring>
+    /// Pictures of `swatch`, one for each side of the ring.
+    priv edges: Vec<wm.thumbnail.Thumbnail>
+    /// The part of the screen the surface covers, which clips the pictures.
+    priv bounds: wm.layout.Rect
+    priv motion: wm.animation.Motion<wm.window.Window>
+    /// One for each picture in `motion`, in the same order. Windows stacks them in the order they were
+    /// made.
+    priv thumbnails: Vec<wm.thumbnail.Thumbnail>
+    priv rate: f64
+    priv phase: Phase
+    /// Stay up once the pictures come to rest, as the overview's cards do.
+    priv hold: bool
+}
+
+/// Creates the surface, hidden. It stays above `owner`.
+pub fn Stage.new(owner: wm.window.Window) -> Stage needs { wm.Win } fails { wm.Invalid } {
+    let quiet = wm.win.WS_EX_NOACTIVATE | wm.win.WS_EX_TOOLWINDOW
+    wm.win.register("wm.stage", wm.win.Class { procedure: wm.Win.inert().raw() })?
+    wm.win.register("wm.swatch", wm.win.Class { procedure: wm.Win.swatch().raw() })?
+    // Layered and transparent together let every click through, and a tool window stays out of the
+    // taskbar and Alt+Tab.
+    let surface = wm.win.WS_EX_LAYERED | wm.win.WS_EX_TRANSPARENT | wm.win.WS_EX_TOPMOST | quiet
+    let window = wm.win.create("wm.stage", "wm.stage", surface, wm.layout.Rect { width: 1, height: 1 }, owner.handle)?
+    window.disable_native_transitions()
+    clear_surface(window)?
+    // Windows gives no picture of a layered window's content, so the swatch is an ordinary one that
+    // paints itself.
+    let swatch = wm.win.create("wm.swatch", "wm.swatch", quiet, wm.layout.Rect { width: SWATCH, height: SWATCH }, 0)?
+    // Windows only keeps a picture of a window that's shown, so the swatch is, but cloaked: pictures are
+    // all it's for.
+    if wm.Win.dwm_set(swatch.handle, wm.win.DWMWA_CLOAK, [1i32], 4) < 0 {
+        fail wm.Invalid { message: "couldn't hide the highlight's color window" }
+    }
+    let _ = wm.Win.show(swatch.handle, wm.win.SW_SHOWNOACTIVATE)
+    Stage {
+        window,
+        swatch,
+        ring: .None,
+        edges: [],
+        bounds: wm.layout.Rect {},
+        motion: wm.animation.Motion.new(),
+        thumbnails: [],
+        rate: 1.0,
+        phase: .Idle,
+        hold: false,
+    }
+}
+
+/// Draws `ring` round its window's picture from the next `present` on, or no ring with `None`.
+pub fn Stage.highlight(mut s: Stage, ring: Option<Ring>) needs { wm.Win } {
+    if ring is .Some(new) {
+        let same = if s.ring is .Some(old) { old.color == new.color } else { false }
+        if !same {
+            // Our own window, so painting it now waits on nothing.
+            let _ = wm.Win.set_user_data(s.swatch.handle, wm.win.GWLP_USERDATA, new.color.to_i64())
+            let _ = wm.Win.invalidate(s.swatch.handle, 0, 0)
+            let _ = wm.Win.update_window(s.swatch.handle)
+        }
+    }
+    s.ring = ring
+}
+
+/// Whether the window has a picture on the stage.
+pub fn Stage.shows(s: Stage, window: wm.window.Window) -> bool { s.motion.contains(window) }
+
+/// Whether the message was meant for one of the stage's windows.
+pub fn Stage.owns(s: Stage, message: wm.win.Message) -> bool {
+    message.hwnd == s.window.handle || message.hwnd == s.swatch.handle
+}
+
+/// Shows the slides' pictures over `bounds` and sends them on their way at `rate`, or straight to their
+/// ends without one. With `hold` they stay up when they get there; otherwise the real windows take over.
+pub fn Stage.present(mut s: Stage, slides: Vec<wm.animation.Slide<wm.window.Window>>, bounds: wm.layout.Rect, rate: Option<f64>, hold: bool) needs { wm.Win } {
+    s.hold = hold
+    s.motion.retarget(slides)
+    match rate {
+        .Some(rate) => { s.rate = rate }
+        .None => s.motion.finish()
+    }
+    if s.phase is .Idle || bounds != s.bounds {
+        s.bounds = bounds
+        let _ = wm.Win.set_position(
+            s.window.handle, wm.win.HWND_TOPMOST, bounds.x, bounds.y, bounds.width, bounds.height, wm.win.SWP_NOACTIVATE,
+        )
+    }
+
+    // A new set of pictures is drawn before the old one goes, so there's never a frame with neither.
+    let replaced = s.register()
+    s.draw()
+    for thumbnail in replaced { thumbnail.close() }
+    if s.motion.is_empty() {
+        s.clear()
+        return
+    }
+    match s.phase {
+        .Idle => {
+            let _ = wm.Win.show(s.window.handle, wm.win.SW_SHOWNOACTIVATE)
+            s.phase = .Cover { shown: false }
+        }
+        // The pictures are still over the real windows.
+        .Uncover { .. } => { s.phase = .Live }
+        .Cover { .. } | .Live => {}
+    }
+}
+
+/// Makes `thumbnails` match the pictures in `motion`. Ones that are kept can't be reordered, so when the
+/// order has changed they're all made again, and the old ones are returned to be closed once the new are
+/// drawn. A window Windows won't give a picture of leaves the motion.
+priv fn Stage.register(mut s: Stage) -> Vec<wm.thumbnail.Thumbnail> needs { wm.Win } {
+    let wanted = [frame.window for frame in s.motion.frames()]
+    s.drop_gone()
+    let replaced: Vec<wm.thumbnail.Thumbnail> = []
+    for i in 0..s.thumbnails.len() {
+        if s.thumbnails[i].window != wanted[i] {
+            replaced = std.mem.take(mut s.thumbnails)
+            break
+        }
+    }
+    let before = s.thumbnails.len()
+    for window in wanted[before..] {
+        match wm.thumbnail.Thumbnail.new(s.window, window) {
+            .Some(thumbnail) => s.thumbnails.push(thumbnail)
+            .None => s.motion.remove(window)
+        }
+    }
+    // The ring lies above every picture, so it's made again after any.
+    if s.ring.is_none() || s.thumbnails.len() > before { replaced.append_move(std.mem.take(mut s.edges)) }
+    if s.ring.is_some() && s.edges.is_empty() {
+        for _ in 0..4 { if wm.thumbnail.Thumbnail.new(s.window, s.swatch) is .Some(edge) { s.edges.push(edge) } }
+    }
+    replaced
+}
+
+/// Closes the pictures of windows that have left the motion.
+priv fn Stage.drop_gone(mut s: Stage) needs { wm.Win } {
+    let kept: Vec<wm.thumbnail.Thumbnail> = []
+    for thumbnail in s.thumbnails {
+        if s.motion.contains(thumbnail.window) { kept.push(thumbnail) } else { thumbnail.close() }
+    }
+    s.thumbnails = move kept
+}
+
+priv fn Stage.draw(mut s: Stage) needs { wm.Win } {
+    let clip = wm.layout.Rect { x: 0, y: 0, ..s.bounds }
+    let nothing = wm.layout.Rect {}
+    let sides = [nothing, nothing, nothing, nothing]
+    for frame in s.motion.frames() {
+        let .Some(index) = s.thumbnails.find_index({ made => made.window == frame.window }) else { continue }
+        let rect = wm.layout.Rect { x: frame.rect.x - s.bounds.x, y: frame.rect.y - s.bounds.y, ..frame.rect }
+        s.thumbnails[index].draw(rect, clip)
+        if s.ring is .Some(ring) && ring.window == frame.window { sides = border(rect, ring.width) }
+    }
+    // An empty side hides its picture, as all four are without a ring.
+    for i in 0..s.edges.len() { s.edges[i].draw(sides[i], clip) }
+}
+
+/// Tells the surface that the compositor has presented a frame.
+pub fn Stage.composed(mut s: Stage) { if s.phase is .Cover { .. } { s.phase = .Cover { shown: true } } }
+
+/// Returns `true` once, when the pictures are on screen over the real windows. Cloak and place the real
+/// ones before anything else moves.
+pub fn Stage.take_cover(mut s: Stage) -> bool {
+    if s.phase is .Cover { shown: true } {
+        s.phase = .Live
+        return true
+    }
+    false
+}
+
+/// Whether the pictures are waiting for the real windows to land beneath them, so that `step` needs to
+/// be told whether they have.
+pub fn Stage.awaits_landing(s: Stage) -> bool { if s.phase is .Uncover { patience, .. } { patience > 0 } else { false } }
+
+/// Advances the pictures by `seconds`. Returns `true` when they have come to rest and the real windows
+/// should be shown again. The pictures then stay up until every real window has `landed` beneath its
+/// own.
+pub fn Stage.step(mut s: Stage, seconds: f64, landed: bool) -> bool needs { wm.Win } {
+    match s.phase {
+        .Live => {
+            s.motion.step(s.rate, seconds)
+            s.drop_gone()
+            s.draw()
+            let done = s.motion.settled() && !s.hold
+            if done { s.phase = UNCOVER }
+            done
+        }
+        .Uncover { frames, patience } => {
+            if patience > 0 && !landed {
+                s.phase = .Uncover { frames, patience: patience - 1 }
+            } else if frames > 0 {
+                s.phase = .Uncover { frames: frames - 1, patience: 0 }
+            } else {
+                s.clear()
+            }
+            false
+        }
+        .Idle | .Cover { .. } => false
+    }
+}
+
+/// Puts every picture where it was heading, now. Unless they're held, show the real windows again
+/// straight after.
+pub fn Stage.finish(mut s: Stage) needs { wm.Win } {
+    let live = s.phase is .Live
+    let covering = s.phase is .Cover { .. }
+    if covering && !s.hold {
+        // The real windows were never hidden.
+        s.clear()
+    } else if covering || live {
+        s.motion.finish()
+        s.drop_gone()
+        s.draw()
+        if !s.hold && live { s.phase = UNCOVER }
+    }
+}
+
+/// Whether there are frames still to make.
+pub fn Stage.animating(s: Stage) -> bool {
+    match s.phase {
+        .Idle => false
+        .Live => !(s.hold && s.motion.settled())
+        .Cover { .. } | .Uncover { .. } => true
+    }
+}
+
+pub fn Stage.is_presenting(s: Stage) -> bool { !(s.phase is .Idle) }
+
+/// Whether the real windows must be left alone for now: the pictures aren't on screen yet to hide a
+/// change behind.
+pub fn Stage.covering(s: Stage) -> bool { s.phase is .Cover { .. } }
+
+/// Whether the window's picture is standing in for it, so the real one should be cloaked.
+pub fn Stage.veils(s: Stage, window: wm.window.Window) -> bool { s.phase is .Live && s.motion.contains(window) }
+
+priv fn Stage.clear(mut s: Stage) needs { wm.Win } {
+    s.phase = .Idle
+    s.motion.clear()
+    let _ = wm.Win.show(s.window.handle, wm.win.SW_HIDE)
+    for thumbnail in s.thumbnails { thumbnail.close() }
+    for edge in s.edges { edge.close() }
+    s.thumbnails.clear()
+    s.edges.clear()
+}
+
+pub fn Stage.close(mut s: Stage) needs { wm.Win } {
+    s.clear()
+    let _ = wm.Win.destroy_window(s.window.handle)
+    let _ = wm.Win.destroy_window(s.swatch.handle)
+}
+
+/// The four sides of a border `width` thick round `rect`: top, bottom, left and right.
+priv fn border(rect: wm.layout.Rect, width: i32) -> [wm.layout.Rect; 4] {
+    let outer = rect.inset(-width)
+    [
+        wm.layout.Rect { height: width, ..outer },
+        wm.layout.Rect { y: rect.y + rect.height, height: width, ..outer },
+        wm.layout.Rect { x: outer.x, width, ..rect },
+        wm.layout.Rect { x: rect.x + rect.width, width, ..rect },
+    ]
+}
+
+/// Gives the layered window a surface with nothing on it: one clear pixel. Windows composes the pictures
+/// over whatever size the window is then given.
+priv fn clear_surface(window: wm.window.Window) needs { wm.Win } fails { wm.Invalid } {
+    let dc = wm.Win.create_dc(0)
+    let pixels: u64 = 0
+    // The bitmap's pixels start out zeroed, which is fully clear.
+    let bitmap = wm.Win.create_bitmap(dc, wm.win.Bitmap { width: 1, height: 1 }, 0, mut pixels, 0, 0)
+    let previous = wm.Win.select(dc, bitmap)
+    let by_alpha: u32 = 2
+    let one = wm.win.Point { x: 1, y: 1 }
+    let updated = wm.Win.update_layered(window.handle, 0, 0, one, dc, wm.win.Point {}, 0, wm.win.Blend {}, by_alpha)
+    let why = if updated == 0 { wm.win.last_reason() } else { "" }
+    let _ = wm.Win.select(dc, previous)
+    let _ = wm.Win.delete_object(bitmap)
+    let _ = wm.Win.delete_dc(dc)
+    if updated == 0 { fail wm.Invalid { message: "couldn't make the animation surface: $why" } }
+}
+
+/// Fills the swatch with the colour kept in its user data.
+@c_fn("wm_swatch")
+pub fn paint_swatch(hwnd: u64, message: u32, wparam: u64, lparam: i64) -> i64 {
+    provide { wm.Win } {
+        if message == wm.win.WM_ERASEBKGND { return 1 }
+        if message != wm.win.WM_PAINT { return wm.Win.default_proc(hwnd, message, wparam, lparam) }
+        let paint = wm.win.Paint {}
+        let dc = wm.Win.begin_paint(hwnd, mut paint)
+        let _ = wm.Win.set_brush_color(dc, wm.Win.user_data(hwnd, wm.win.GWLP_USERDATA).to_u32())
+        let _ = wm.Win.fill(dc, paint.area, wm.Win.stock_object(wm.win.DC_BRUSH))
+        let _ = wm.Win.end_paint(hwnd, paint)
+        0
+    }
+}

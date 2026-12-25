@@ -1,0 +1,28 @@
+namespace wm.window
+
+priv fn app() -> Info { Info { title: "Editor", visible: true, style: wm.win.WS_CAPTION } }
+
+test "a plain app window is tiled" { assert app().skip() == .None }
+
+test "owned and tool windows are skipped" {
+    assert (Info { owned: true, ..app() }).skip() == .Some(.Owned)
+    assert (Info { ex_style: wm.win.WS_EX_TOOLWINDOW, ..app() }).skip() == .Some(.ToolWindow)
+}
+
+test "the app window style overrides an owner and a tool window" {
+    let forced = Info { owned: true, ex_style: wm.win.WS_EX_TOOLWINDOW | wm.win.WS_EX_APPWINDOW, ..app() }
+    assert forced.skip() == .None
+}
+
+test "child controls and captionless surfaces are skipped" {
+    assert (Info { style: wm.win.WS_CAPTION | wm.win.WS_CHILD, ..app() }).skip() == .Some(.Child)
+    assert (Info { style: 0, ..app() }).skip() == .Some(.Uncaptioned)
+}
+
+test "fixed-size and dialog-class windows are dialog-like" {
+    let resizable = Info { style: wm.win.WS_CAPTION | wm.win.WS_THICKFRAME, ..app() }
+    assert !resizable.dialog_like()
+    assert app().dialog_like()
+    let dialog = Info { class: "#32770", ..resizable }
+    assert dialog.dialog_like()
+}

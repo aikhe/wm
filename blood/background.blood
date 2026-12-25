@@ -1,0 +1,115 @@
+/// Work that may take its time, off the message loop's thread: writing files and launching apps. Each
+/// has a thread that sleeps until it's given something.
+namespace wm.background
+
+/// A file to write whole.
+pub struct Save {
+    pub path: str
+    pub text: str
+}
+
+/// An app to start: a path, a name Windows knows, a shortcut or a URL, and its arguments.
+pub struct Launch {
+    pub run: str
+    pub args: Option<str>
+}
+
+pub linear struct Writer {
+    priv jobs: std.sync.Sink<Save>
+    priv thread: std.sys.Thread<()>
+}
+
+pub linear struct Launcher {
+    priv jobs: std.sync.Sink<Launch>
+    priv thread: std.sys.Thread<()>
+}
+
+pub fn Writer.new() -> Writer needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads } fails { wm.Invalid } {
+    let jobs: std.sync.Channel<Save> = std.sync.Channel.unbounded()
+    let sink = jobs.sink()
+    match std.sys.Thread.spawn(move jobs, std.sys.Thread.Options { name: .Some("wm saves") }, { move jobs => write_all(move jobs) }) {
+        .Ok(thread) => Writer { jobs: sink, thread }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            std.sync.Channel.release(move arg)
+            std.sync.Sink.release(move sink)
+            fail wm.Invalid { message: "couldn't start saving in the background" }
+        }
+    }
+}
+
+pub fn Writer.save(w: Writer, path: str, text: str) {
+    let _ = w.jobs.send(Save { path: path.clone(), text: text.clone() })
+}
+
+/// Waits for everything saved so far to be on disk.
+pub fn Writer.finish(move w: Writer) {
+    let Writer { jobs, thread } = move w
+    jobs.close()
+    std.sys.Thread.join(move thread)
+    std.sync.Sink.release(move jobs)
+}
+
+priv fn write_all(move jobs: std.sync.Channel<Save>) needs { std.sys.Fs, std.sys.Stdio } {
+    loop {
+        let first = jobs.recv() catch { std.sync.ChannelClosed {} => break }
+        // Saves of one file that piled up are written once, with the latest text.
+        let waiting: Vec<Save> = [first]
+        loop {
+            match jobs.try_recv() {
+                .Ok(next) => {
+                    waiting.retain { save => save.path != next.path }
+                    waiting.push(move next)
+                }
+                .Err(_) => break
+            }
+        }
+        for save in waiting { wm.session.save(save.path, save.text) }
+    }
+    std.sync.Channel.release(move jobs)
+}
+
+pub fn Launcher.new() -> Launcher needs { wm.Win, std.sys.Stdio, std.sys.Threads } fails { wm.Invalid } {
+    let jobs: std.sync.Channel<Launch> = std.sync.Channel.unbounded()
+    let sink = jobs.sink()
+    match std.sys.Thread.spawn(move jobs, std.sys.Thread.Options { name: .Some("wm launch") }, { move jobs => launch_all(move jobs) }) {
+        .Ok(thread) => Launcher { jobs: sink, thread }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            std.sync.Channel.release(move arg)
+            std.sync.Sink.release(move sink)
+            fail wm.Invalid { message: "couldn't start launching in the background" }
+        }
+    }
+}
+
+pub fn Launcher.launch(l: Launcher, move app: Launch) { let _ = l.jobs.send(move app) }
+
+/// Gives the app being launched a second to get going. Windows can take far longer, so then wm exits without
+/// it.
+pub fn Launcher.finish(move l: Launcher) needs { std.sys.Clock, std.os.Libc } {
+    let Launcher { jobs, thread } = move l
+    jobs.close()
+    let deadline = std.sys.Clock.now() + 1_000_000_000
+    while !thread.is_finished() {
+        if std.sys.Clock.now() > deadline { std.os.exit(0) }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+    }
+    std.sys.Thread.join(move thread)
+    std.sync.Sink.release(move jobs)
+}
+
+priv fn launch_all(move jobs: std.sync.Channel<Launch>) needs { wm.Win, std.sys.Stdio } {
+    // What ShellExecute asks for on a thread of its own.
+    let apartment: u32 = 2
+    let no_ole1: u32 = 4
+    let _ = wm.Win.start_com(0, apartment | no_ole1)
+    loop {
+        let app = jobs.recv() catch { std.sync.ChannelClosed {} => break }
+        let args = wm.win.wide(app.args ?? "")
+        let result = wm.Win.open_file(0, wm.win.wide("open"), wm.win.wide(app.run), args, 0, wm.win.SW_SHOWNORMAL)
+        // Windows' own convention for failure.
+        if result <= 32 { std.sys.Stdio.eprintln("couldn't launch ${app.run} (error $result)") }
+    }
+    std.sync.Channel.release(move jobs)
+}

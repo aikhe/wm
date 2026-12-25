@@ -1,4 +1,4 @@
-# wm-bar: a separate native Rust bar for wm. Save to reload.
+# wm-bar: a separate native bar for wm. Save to reload.
 # Pixels are physical, matching wm's layout.reserved_top. Unknown keys are errors.
 # In wm's config.toml, set [layout] reserved_top = 28 (or your chosen height).
 # This bar does not register an AppBar or change the Windows work area.

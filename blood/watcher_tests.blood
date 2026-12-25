@@ -1,0 +1,39 @@
+namespace wm.watcher
+
+priv fn gap(update: Option<Update>) -> Option<i32> {
+    match update {
+        .Some(.Accepted(config)) => .Some(config.layout.gap)
+        .Some(.Rejected(_)) => .Some(-1)
+        .None => .None
+    }
+}
+
+test "saves, replacements, errors and recovery are event driven" {
+    provide { wm.Win, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let folder = "${std.sys.Env.var("TEMP") ?? "."}\\wm-watch-${wm.Win.process_id()}-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir(folder)?
+        let path = "$folder\\config.toml"
+        std.sys.write_text(path, "")?
+        let watcher = Watcher.new(path, wm.config.Texts { config: "", setups: "" })?
+        defer Watcher.close(move watcher)
+        // No reloads while idle.
+        assert gap(watcher.wait(350)) == .None
+
+        std.sys.write_text(path, "[layout]\ngap=12")?
+        assert gap(watcher.wait(4000)) == .Some(12)
+        std.sys.write_text(path, "[layout]\ngap=-1")?
+        assert gap(watcher.wait(4000)) == .Some(-1)
+        std.sys.write_text(path, "[layout]\ngap=16")?
+        assert gap(watcher.wait(4000)) == .Some(16)
+
+        // Another file in the folder is not a config edit.
+        std.sys.write_text("$folder\\unrelated", "changed")?
+        assert gap(watcher.wait(350)) == .None
+        // A manual retry must work even if a previous apply was rejected.
+        watcher.reload()
+        assert gap(watcher.wait(4000)) == .Some(16)
+
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.remove("$folder\\unrelated")?
+    }
+}

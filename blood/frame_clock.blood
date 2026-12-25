@@ -1,0 +1,44 @@
+/// Paces animation frames to the compositor, in the one loop. Nothing here runs while the desktop is
+/// at rest.
+namespace wm.frame_clock
+
+pub struct FrameClock {
+    /// When the last frame was presented, while frames are being made.
+    priv last: Option<u64> = .None
+    /// Seconds between two refreshes of the screen.
+    priv period: f64 = 0.0
+}
+
+pub fn FrameClock.new() -> FrameClock { FrameClock {} }
+
+/// Forgets the last frame, so the next run starts fresh.
+pub fn FrameClock.rest(mut c: FrameClock) { c.last = .None }
+
+/// Blocks until the compositor has presented what was submitted, then returns the seconds the next
+/// frame should advance by. That is a whole number of refreshes, so the jitter in when this thread
+/// wakes never shows as uneven motion, and a missed refresh is caught up on.
+pub fn FrameClock.wait(mut c: FrameClock) -> f64 needs { wm.Win, std.sys.Clock } {
+    // It waits on the compositor, never on an app. Without one (a remote session) there's nothing to
+    // wait for, so don't spin.
+    if wm.Win.dwm_flush() < 0 { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
+    let now = std.sys.Clock.now()
+    let before = c.last
+    c.last = .Some(now)
+    let .Some(last) = before else {
+        c.period = refresh_period()
+        return c.period
+    }
+    let refreshes = std.f64.round((now - last).to_f64() / 1e9 / c.period)
+    std.f64.max(refreshes, 1.0) * c.period
+}
+
+/// Windows' `DWM_TIMING_INFO` in 32-bit words, which starts with its size and then the refresh rate as
+/// a fraction.
+priv const TIMING_WORDS: u64 = 73
+
+pub fn refresh_period() -> f64 needs { wm.Win } {
+    let info: Vec<u32> = Vec.filled(TIMING_WORDS, 0)
+    info[0] = (TIMING_WORDS * 4).to_u32()
+    let known = wm.Win.dwm_timing(0, mut info) >= 0 && info[1] != 0 && info[2] != 0
+    if known { info[2].to_f64() / info[1].to_f64() } else { 1.0 / 60.0 }
+}

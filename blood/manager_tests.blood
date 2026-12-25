@@ -1,0 +1,659 @@
+namespace wm.manager
+
+priv const VIEWPORT: wm.layout.Rect = wm.layout.Rect { x: 0, y: 0, width: 1000, height: 800 }
+
+/// No animations and nothing printed.
+priv const STILL: str = "[animations]\nenabled=false\n[behavior]\nlog_events=false\n"
+
+priv struct FakeWindow {
+    window: wm.window.Window
+    exe: str
+    bounds: wm.layout.Rect
+    cloaked: bool = false
+    marked_cloaked: bool = false
+    parked: bool = false
+    topmost: bool = false
+    visible: bool = true
+}
+
+/// A desktop that only exists here.
+priv struct FakeDesktop {
+    windows: Vec<FakeWindow>
+    /// Top first.
+    z_order: Vec<wm.window.Window>
+    foreground: Option<wm.window.Window>
+    now: u64 = 0
+    session: str = ""
+    saved_session: str = ""
+    published: wm.bar.Snapshot = wm.bar.Snapshot {}
+    recorded: Vec<(wm.bar.Diag, u64)> = []
+    hooked: bool = true
+    overview: bool = false
+    slides: Vec<wm.animation.Slide<wm.window.Window>> = []
+    presenting: bool = false
+}
+
+priv fn win(id: u64) -> wm.window.Window { wm.window.Window { handle: id } }
+
+/// A desktop with windows 1, 2 and so on, each a program's name and where it is across the screen.
+priv fn desktop(windows: Vec<(str, i32)>, foreground: Option<u64>) -> std.sync.Mutex<FakeDesktop> {
+    let front: Option<wm.window.Window> = if foreground is .Some(id) { .Some(win(id)) } else { .None }
+    let d = FakeDesktop { windows: [], z_order: [], foreground: front }
+    for (exe, x) in windows { d.add(exe, x) }
+    std.sync.Mutex.new(move d)
+}
+
+priv fn discard(move desk: std.sync.Mutex<FakeDesktop>) { let _ = std.sync.Mutex.into_inner(move desk) }
+
+priv fn FakeDesktop.add(mut d: FakeDesktop, exe: str, x: i32) {
+    let window = win(d.windows.len() + 1)
+    d.windows.push(FakeWindow { window, exe: exe.clone(), bounds: wm.layout.Rect { x, y: 0, width: 500, height: 600 } })
+    d.z_order.push(window)
+}
+
+priv fn FakeDesktop.at(d: FakeDesktop, window: wm.window.Window) -> Option<u64> { d.windows.find_index({ known => known.window == window }) }
+
+priv fn FakeDesktop.is_visible(d: FakeDesktop, window: wm.window.Window) -> bool {
+    if d.at(window) is .Some(i) { d.windows[i].visible } else { false }
+}
+
+priv fn FakeDesktop.raise(mut d: FakeDesktop, window: wm.window.Window) {
+    let .Some(at) = d.at(window) else { return }
+    let topmost = d.windows[at].topmost
+    let order: Vec<wm.window.Window> = []
+    let raised = false
+    for other in d.z_order {
+        if other == window { continue }
+        let above = !topmost && d.windows[d.at(other) ?? 0].topmost
+        if !raised && !above {
+            order.push(window)
+            raised = true
+        }
+        order.push(other)
+    }
+    if !raised { order.push(window) }
+    d.z_order = move order
+}
+
+priv layer Platform.Fake(desk: view std.sync.Mutex<FakeDesktop>): wm.Platform needs { std.sys.Fs } {
+    fn visible_windows() -> Vec<wm.window.Window> { desk.with { mut d => [window for window in d.z_order if d.is_visible(window)] } }
+    fn is_visible(window: wm.window.Window) -> bool { desk.with { mut d => d.is_visible(window) } }
+    fn foreground() -> Option<wm.window.Window> { desk.with { mut d => d.foreground } }
+    fn desktop() -> wm.window.Window { win(9999) }
+    fn info(window: wm.window.Window) -> wm.window.Info {
+        desk.with { mut d =>
+            if d.at(window) is .Some(i) {
+                wm.window.Info {
+                    title: d.windows[i].exe.clone(),
+                    class: "AppClass",
+                    bounds: d.windows[i].bounds,
+                    visible: d.windows[i].visible,
+                    cloaked: d.windows[i].cloaked,
+                    style: wm.win.WS_CAPTION | wm.win.WS_THICKFRAME,
+                }
+            } else {
+                wm.window.Info {}
+            }
+        }
+    }
+    fn skip(_window: wm.window.Window, info: wm.window.Info) -> Option<wm.window.Skip> { info.skip() }
+    fn exe(window: wm.window.Window) -> Option<str> {
+        desk.with { mut d => if d.at(window) is .Some(i) { .Some(d.windows[i].exe.clone()) } else { .None } }
+    }
+    fn exe_path(window: wm.window.Window) -> Option<str> {
+        desk.with { mut d => if d.at(window) is .Some(i) { .Some("C:\\apps\\${d.windows[i].exe}") } else { .None } }
+    }
+    fn class(_window: wm.window.Window) -> str { "AppClass" }
+    fn title(window: wm.window.Window) -> str {
+        desk.with { mut d => if d.at(window) is .Some(i) { d.windows[i].exe.clone() } else { "" } }
+    }
+    fn bounds(window: wm.window.Window) -> wm.layout.Rect {
+        desk.with { mut d => if d.at(window) is .Some(i) { d.windows[i].bounds } else { wm.layout.Rect {} } }
+    }
+    fn topmost(window: wm.window.Window) -> bool { desk.with { mut d => if d.at(window) is .Some(i) { d.windows[i].topmost } else { false } } }
+    fn cloaked(window: wm.window.Window) -> bool { desk.with { mut d => if d.at(window) is .Some(i) { d.windows[i].cloaked } else { false } } }
+    fn is_marked_cloaked(window: wm.window.Window) -> bool {
+        desk.with { mut d => if d.at(window) is .Some(i) { d.windows[i].marked_cloaked } else { false } }
+    }
+    fn set_cloak(window: wm.window.Window, cloaked: bool) -> bool {
+        desk.with { mut d =>
+            if d.at(window) is .Some(i) {
+                d.windows[i].cloaked = cloaked
+                d.windows[i].marked_cloaked = cloaked
+                true
+            } else {
+                false
+            }
+        }
+    }
+    fn uncloak_all() {
+        desk.with { mut d =>
+            for i in 0..d.windows.len() {
+                if d.windows[i].marked_cloaked {
+                    d.windows[i].cloaked = false
+                    d.windows[i].marked_cloaked = false
+                }
+            }
+        }
+    }
+    fn mark_parked(window: wm.window.Window, parked: bool) { desk.with { mut d => if d.at(window) is .Some(i) { d.windows[i].parked = parked } } }
+    fn is_parked(window: wm.window.Window) -> bool { desk.with { mut d => if d.at(window) is .Some(i) { d.windows[i].parked } else { false } } }
+    fn place(window: wm.window.Window, rect: wm.layout.Rect) -> bool {
+        desk.with { mut d =>
+            if d.at(window) is .Some(i) {
+                d.windows[i].bounds = rect
+                true
+            } else {
+                false
+            }
+        }
+    }
+    fn place_behind(window: wm.window.Window, other: wm.window.Window) {
+        desk.with { mut d =>
+            let order: Vec<wm.window.Window> = []
+            for known in d.z_order {
+                if known != window { order.push(known) }
+                if known == other { order.push(window) }
+            }
+            d.z_order = move order
+        }
+    }
+    fn set_topmost(window: wm.window.Window, topmost: bool) {
+        desk.with { mut d =>
+            if d.at(window) is .Some(i) { d.windows[i].topmost = topmost }
+            d.raise(window)
+        }
+    }
+    fn close(window: wm.window.Window) { hide(desk, window) }
+    fn focus(window: wm.window.Window) {
+        desk.with { mut d =>
+            d.foreground = .Some(window)
+            d.raise(window)
+        }
+    }
+    fn snapshot(_window: wm.window.Window) -> Option<wm.window.Snapshot> { .Some(wm.window.Snapshot {}) }
+    fn restore(_window: wm.window.Window, _snapshot: wm.window.Snapshot) {}
+    fn screen_height() -> i32 { VIEWPORT.height }
+    fn work_area() -> wm.layout.Rect fails { wm.Invalid } { VIEWPORT }
+    fn now() -> u64 { desk.with { mut d => d.now } }
+    fn publish(state: wm.bar.Snapshot) { desk.with { mut d => d.published = state } }
+    fn record(kind: wm.bar.Diag, window: u64, _code: u32) { desk.with { mut d => d.recorded.push((kind, window)) } }
+    fn set_hotkeys(_bindings: Vec<wm.bindings.Binding>) fails { wm.Invalid } {}
+    fn set_hooks(enabled: bool) { desk.with { mut d => d.hooked = enabled } }
+    fn load_rules() -> wm.rules.Rules { wm.rules.Rules.read(.None) }
+    fn save_rules(mut _rules: wm.rules.Rules) {}
+    fn load_session() -> wm.session.Saved { wm.session.parse(desk.with({ mut d => d.session.clone() })) }
+    fn save_session(text: str) { desk.with { mut d => d.saved_session = text.clone() } }
+    fn save_setups(_path: str, _text: str) {}
+    fn launch(_apps: Vec<wm.background.Launch>) {}
+    fn configure_presentation(_config: wm.config.Config) {}
+    fn cancel_swipe() {}
+    fn is_overview_open() -> bool { desk.with { mut d => d.overview } }
+    fn open_overview() { desk.with { mut d => d.overview = true } }
+    fn close_overview(_layout: wm.layout.Workspaces<wm.window.Window>, _placements: Vec<wm.layout.Placement<wm.window.Window>>) {
+        desk.with { mut d => d.overview = false }
+    }
+    fn show_overview(_layout: wm.layout.Workspaces<wm.window.Window>, _placements: Vec<wm.layout.Placement<wm.window.Window>>) {}
+    fn overview_target(_x: i32, _y: i32) -> Option<wm.overview.Target> { .None }
+    fn focus_overview() {}
+    fn is_covering() -> bool { false }
+    fn is_veiled(_window: wm.window.Window) -> bool { false }
+    fn has_picture(window: wm.window.Window) -> bool {
+        desk.with { mut d => d.slides.find_index({ slide => slide.window == window }).is_some() }
+    }
+    fn is_presenting() -> bool { desk.with { mut d => d.presenting } }
+    fn present(slides: Vec<wm.animation.Slide<wm.window.Window>>, _bounds: wm.layout.Rect, _rate: Option<f64>, hold: bool) {
+        desk.with { mut d =>
+            d.slides = slides.clone()
+            d.presenting = hold || !slides.is_empty()
+        }
+    }
+    fn settle_presentation() {
+        desk.with { mut d =>
+            d.slides = []
+            d.presenting = false
+        }
+    }
+}
+
+priv fn hide(desk: view std.sync.Mutex<FakeDesktop>, window: wm.window.Window) {
+    desk.with { mut d => if d.at(window) is .Some(i) { d.windows[i].visible = false } }
+}
+
+/// Windows shows a window it brings forward, whatever we had done with it.
+priv fn bring_forward(desk: view std.sync.Mutex<FakeDesktop>, window: wm.window.Window) {
+    desk.with { mut d =>
+        if d.at(window) is .Some(i) { d.windows[i].cloaked = false }
+        d.foreground = .Some(window)
+    }
+}
+
+priv fn recorded(desk: view std.sync.Mutex<FakeDesktop>, kind: wm.bar.Diag, window: u64) -> bool {
+    desk.with { mut d => d.recorded.contains((kind, window)) }
+}
+
+priv fn published(desk: view std.sync.Mutex<FakeDesktop>) -> wm.bar.Snapshot { desk.with { mut d => d.published } }
+
+priv fn make(text: str) -> Manager needs { wm.Platform, std.sys.Stdio } fails { wm.Invalid } { make_with(text, "")? }
+
+priv fn make_with(text: str, setups: str) -> Manager needs { wm.Platform, std.sys.Stdio } fails { wm.Invalid } {
+    let config = wm.config.Config.parse_with(text, setups)?
+    let viewport = config.viewport(VIEWPORT)?
+    Manager.new(move config, viewport, "setups.toml")
+}
+
+priv fn click_on(mut m: Manager, window: wm.window.Window) needs { wm.Platform, std.sys.Stdio } {
+    wm.Platform.focus(window)
+    m.handle(.Focused(window))
+}
+
+/// Floats the window, as the user would after focusing it.
+priv fn float(mut m: Manager, window: wm.window.Window) needs { wm.Platform, std.sys.Stdio } {
+    let _ = m.layout.focus(window)
+    let _ = m.perform(.Toggle(.Floating))
+}
+
+test "returning to a workspace stacks real floats as their pictures were shown" {
+    let layout: wm.layout.Workspaces<i32> = wm.layout.Workspaces.new(wm.layout.Rect { width: 1000, height: 600 }, 10)
+    let _ = layout.insert(1, .Tiled, .None)
+    let _ = layout.focus_workspace(1)
+    let _ = layout.insert(2, .Tiled, .None)
+    let _ = layout.insert(5, .Tiled, .None)
+    let _ = layout.insert(3, .Floating, .None)
+    let _ = layout.insert(4, .Floating, .None)
+    let _ = layout.focus(2)
+    let _ = layout.focus_workspace(0)
+    let _ = layout.focus_workspace(1)
+
+    // Foreground tile, another workspace's tile, then a second tile between this workspace's floats.
+    let z_order: Vec<i32> = [2, 1, 3, 5, 4]
+    let visible = [item for item in layout.placements() if item.visible]
+    for lowered in tiles_to_lower(visible, z_order) {
+        let order: Vec<i32> = []
+        for window in z_order {
+            if window != lowered.tile { order.push(window) }
+            if window == lowered.float { order.push(lowered.tile) }
+        }
+        z_order = move order
+    }
+    assert z_order == [1, 3, 4, 2, 5]
+    assert layout.focused() == .Some(2)
+    assert tiles_to_lower(visible, z_order).is_empty()
+
+    stack(mut visible, layout, true, layout.focused(), z_order)
+    assert [item.window for item in visible] == [5, 2, 4, 3]
+    stack(mut visible, layout, false, layout.focused(), z_order)
+    assert visible[visible.len() - 1].window == 2
+}
+
+test "pictures follow the given order until a window is raised" {
+    let layout: wm.layout.Workspaces<i32> = wm.layout.Workspaces.new(wm.layout.Rect { width: 1000, height: 600 }, 10)
+    let _ = layout.insert(1, .Tiled, .None)
+    let _ = layout.insert(2, .Floating, .None)
+    let _ = layout.focus(1)
+    // The float is on top though the tile has focus.
+    let z_order: Vec<i32> = [2, 1]
+    let placements = layout.placements()
+    stack(mut placements, layout, false, .None, z_order)
+    assert placements[1].window == 2
+    stack(mut placements, layout, false, .Some(1), z_order)
+    assert placements[1].window == 1
+}
+
+test "a browser raised after a delayed hide keeps its workspace and focus" {
+    let desk = desktop([("mail.exe", 0), ("browser.exe", 500)], .Some(2))
+    defer discard(move desk)
+    provide { Platform.Fake(desk), std.sys.SystemFs, std.sys.SystemStdio } {
+        let (source, browser) = (win(1), win(2))
+        let m = make(STILL)?
+        let _ = m.perform(.Move(.Down))
+        let _ = m.perform(.Workspace(0))
+        assert wm.Platform.foreground() == .Some(source)
+        assert wm.Platform.cloaked(browser)
+
+        // Windows has already shown and activated the browser for the link.
+        bring_forward(desk, browser)
+        m.handle(.Hidden(browser))
+        m.handle(.Appeared(browser))
+        m.handle(.Focused(source))
+
+        assert m.layout.workspace_of(browser) == .Some(1)
+        assert m.layout.active_workspace().index == 1
+        assert m.layout.focused() == .Some(browser)
+        assert wm.Platform.foreground() == .Some(browser)
+        assert !wm.Platform.is_marked_cloaked(browser)
+        assert wm.Platform.cloaked(source)
+    }
+}
+
+test "hidden and minimizing windows still leave the layout" {
+    let desk = desktop([("mail.exe", 0), ("browser.exe", 500)], .None)
+    defer discard(move desk)
+    provide { Platform.Fake(desk), std.sys.SystemFs, std.sys.SystemStdio } {
+        let m = make(STILL)?
+        hide(desk, win(1))
+        m.handle(.Hidden(win(1)))
+        assert !m.layout.contains(win(1))
+        // Windows announces minimization while the window can still be visible.
+        m.handle(.MinimizeStarted(win(2)))
+        assert !m.layout.contains(win(2))
+    }
+}
+
+test "a late cloaked event and the uncloak trap are handled safely" {
+    let desk = desktop([("a.exe", 0), ("b.exe", 500)], .Some(2))
+    defer discard(move desk)
+    provide { Platform.Fake(desk), std.sys.SystemFs, std.sys.SystemStdio } {
+        let (a, b) = (win(1), win(2))
+        let m = make(STILL)?
+        // Moving B to workspace 2 cloaks A on workspace 1.
+        let _ = m.perform(.Move(.Down))
+        assert wm.Platform.cloaked(a) && !wm.Platform.cloaked(b)
+
+        // Back on workspace 1, a stale event must not evict A.
+        let _ = m.perform(.Workspace(0))
+        assert !wm.Platform.cloaked(a)
+        m.handle(.Cloaked(a))
+        assert m.layout.contains(a)
+        assert recorded(desk, .StaleEvent, 1)
+
+        // Windows uncloaks B by itself while A has the keyboard, so it goes back out of sight.
+        desk.with { mut d => d.windows[1].cloaked = false }
+        m.handle(.Appeared(b))
+        assert wm.Platform.cloaked(b)
+        assert recorded(desk, .UncloakTrap, 2)
+    }
+}
+
+test "the scratchpad stashes, cloaks, summons centered and is in the saved session" {
+    let desk = desktop([("a.exe", 0), ("b.exe", 500)], .Some(2))
+    defer discard(move desk)
+    provide { Platform.Fake(desk), std.sys.SystemFs, std.sys.SystemStdio } {
+        let (a, b) = (win(1), win(2))
+        let m = make(STILL)?
+        let _ = m.perform(.ScratchpadMark)
+        assert m.layout.is_scratchpad(b)
+        assert wm.Platform.cloaked(b)
+        assert m.layout.focused() == .Some(a)
+        assert published(desk).scratchpad == 1 && !published(desk).scratchpad_shown
+        assert desk.with({ mut d => d.saved_session.clone() }).contains("scratch\t0\t2\tb.exe")
+
+        // Summoned on the empty workspace 2.
+        let _ = m.perform(.Focus(.Down))
+        let _ = m.perform(.ScratchpadToggle)
+        assert !wm.Platform.cloaked(b)
+        assert m.layout.focused() == .Some(b)
+        let bounds = wm.Platform.bounds(b)
+        assert bounds.x == (VIEWPORT.width - bounds.width) / 2
+        assert published(desk).mode == 5
+
+        let _ = m.perform(.ScratchpadToggle)
+        assert wm.Platform.cloaked(b)
+    }
+}
+
+test "pausing unhooks and restores, and resuming reconciles the live desktop" {
+    let desk = desktop([("a.exe", 0), ("b.exe", 500)], .Some(2))
+    defer discard(move desk)
+    provide { Platform.Fake(desk), std.sys.SystemFs, std.sys.Stdio.Null } {
+        let (a, b, c) = (win(1), win(2), win(3))
+        let m = make(STILL)?
+        let _ = m.perform(.Move(.Down))
+        assert wm.Platform.cloaked(a)
+
+        let _ = m.perform(.TogglePause)
+        assert m.paused
+        assert !desk.with({ mut d => d.hooked })
+        assert !wm.Platform.cloaked(a)
+        assert published(desk).paused
+
+        // Events while paused are ignored.
+        desk.with { mut d => d.add("c.exe", 100) }
+        m.handle(.Appeared(c))
+        assert !m.layout.contains(c)
+        hide(desk, b)
+
+        let _ = m.perform(.TogglePause)
+        assert !m.paused
+        assert desk.with({ mut d => d.hooked })
+        assert !m.layout.contains(b)
+        assert m.layout.contains(a) && m.layout.contains(c)
+        assert !published(desk).paused
+    }
+}
+
+test "a crash is recovered from: windows uncloaked, pulled back and put where they were" {
+    let desk = desktop([("a.exe", 0), ("b.exe", 500), ("c.exe", 200)], .None)
+    defer discard(move desk)
+    provide { Platform.Fake(desk), std.sys.SystemFs, std.sys.SystemStdio } {
+        // A was cloaked on the first workspace and B parked off stage on the second.
+        desk.with { mut d =>
+            d.windows[0].cloaked = true
+            d.windows[0].marked_cloaked = true
+            d.windows[1].parked = true
+            d.windows[1].bounds.y = VIEWPORT.height + 50
+            d.session = "# active\t1\ntiled\t0\t1\ta.exe\tAppClass\t600\ntiled\t1\t2\tb.exe\tAppClass\t700\nscratch\t0\t3\tc.exe\tAppClass\n"
+        }
+        let m = make(STILL)?
+        assert !wm.Platform.is_parked(win(2))
+        assert recorded(desk, .OffstageRecovered, 2)
+        assert m.layout.active_workspace().index == 1
+        assert m.layout.workspace_of(win(1)) == .Some(0)
+        assert m.layout.workspace_of(win(2)) == .Some(1)
+        assert m.layout.is_scratchpad(win(3))
+        assert wm.Platform.cloaked(win(3))
+    }
+}
+
+test "a quiet window's focus steal is undone and a rejected reload keeps the config" {
+    let desk = desktop([("a.exe", 0)], .Some(1))
+    defer discard(move desk)
+    provide { Platform.Fake(desk), std.sys.SystemFs, std.sys.Stdio.Null } {
+        let (a, chat) = (win(1), win(2))
+        let m = make("workspaces=['web','chat']\n$STILL[[window_rules]]\nexe='chat.exe'\nworkspace='chat'\nfocus=false")?
+        let before = m.layout.active_workspace().index
+        desk.with { mut d => d.add("chat.exe", 0) }
+        m.handle(.Appeared(chat))
+        assert m.layout.workspace_of(chat) == .Some(1)
+        assert m.layout.active_workspace().index == before
+        // It takes the keyboard a second later, and loses it again.
+        desk.with { mut d =>
+            d.now = 1_000_000_000
+            d.foreground = .Some(chat)
+        }
+        m.handle(.Focused(chat))
+        assert wm.Platform.foreground() == .Some(a)
+        assert m.layout.active_workspace().index == before
+
+        m.reload(.Rejected("bad syntax"))
+        assert m.config.workspaces == ["web", "chat"]
+        assert recorded(desk, .ReloadRejected, 0)
+    }
+}
+
+test "a swipe moves the pictures and then the focus" {
+    let desk = desktop([("a.exe", 0), ("b.exe", 500)], .Some(1))
+    defer discard(move desk)
+    provide { Platform.Fake(desk), std.sys.SystemFs, std.sys.SystemStdio } {
+        let m = make("[behavior]\nlog_events=false")?
+        let _ = m.layout.focus(win(1))
+        m.apply()
+        m.swipe(.Start(.Horizontal))
+        assert m.swipe_base.is_some()
+        m.swipe(.Update { axis: .Horizontal, offset: -120 })
+        assert wm.Platform.has_picture(win(1))
+        m.swipe(.Commit(.Right))
+        assert m.swipe_base.is_none()
+        assert m.layout.focused() == .Some(win(2))
+    }
+}
+
+test "closing a floating window keeps the remaining floats above tiles" {
+    let desk = desktop([("tile.exe", 0), ("float1.exe", 100), ("float2.exe", 200)], .Some(1))
+    defer discard(move desk)
+    provide { Platform.Fake(desk), std.sys.SystemFs, std.sys.SystemStdio } {
+        let (tiled, float1, float2) = (win(1), win(2), win(3))
+        let m = make("${STILL}floating_above_tiled=false")?
+        float(mut m, float1)
+        float(mut m, float2)
+        assert wm.Platform.visible_windows() == [float2, float1, tiled]
+        assert m.layout.focused() == .Some(float2)
+
+        // The hide arrives before Windows says float1 has focus.
+        hide(desk, float2)
+        m.handle(.Hidden(float2))
+        assert m.layout.focused() == .Some(float1)
+        assert wm.Platform.foreground() == .Some(float1)
+        assert wm.Platform.visible_windows() == [float1, tiled]
+
+        hide(desk, float1)
+        m.handle(.Destroyed(float1))
+        assert m.layout.focused() == .Some(tiled)
+        assert wm.Platform.foreground() == .Some(tiled)
+    }
+}
+
+test "closing the top float leaves a tile above the other float" {
+    let desk = desktop([("tile.exe", 0), ("float1.exe", 100), ("float2.exe", 200)], .Some(1))
+    defer discard(move desk)
+    provide { Platform.Fake(desk), std.sys.SystemFs, std.sys.SystemStdio } {
+        let (tiled, float1, float2) = (win(1), win(2), win(3))
+        let m = make("${STILL}floating_above_tiled=false")?
+        float(mut m, float1)
+        float(mut m, float2)
+        click_on(mut m, tiled)
+        click_on(mut m, float2)
+        assert wm.Platform.visible_windows() == [float2, tiled, float1]
+        hide(desk, float2)
+        m.handle(.Destroyed(float2))
+        assert m.layout.focused() == .Some(tiled)
+        assert wm.Platform.visible_windows() == [tiled, float1]
+    }
+}
+
+test "closing the top tile leaves a float above the other tile" {
+    let desk = desktop([("tile1.exe", 0), ("tile2.exe", 500), ("float1.exe", 100)], .Some(1))
+    defer discard(move desk)
+    provide { Platform.Fake(desk), std.sys.SystemFs, std.sys.SystemStdio } {
+        let (tile1, tile2, float1) = (win(1), win(2), win(3))
+        let m = make("${STILL}floating_above_tiled=false")?
+        float(mut m, float1)
+        click_on(mut m, tile2)
+        assert wm.Platform.visible_windows() == [tile2, float1, tile1]
+        hide(desk, tile2)
+        m.handle(.Hidden(tile2))
+        assert m.layout.focused() == .Some(float1)
+        assert wm.Platform.visible_windows() == [float1, tile1]
+    }
+}
+
+test "closing the top float without tiles focuses the next float, not the desktop" {
+    let desk = desktop([("float1.exe", 100), ("float2.exe", 200)], .None)
+    defer discard(move desk)
+    provide { Platform.Fake(desk), std.sys.SystemFs, std.sys.SystemStdio } {
+        let (float1, float2) = (win(1), win(2))
+        let m = make("$STILL[[window_rules]]\nexe='float1.exe'\nmode='float'\n[[window_rules]]\nexe='float2.exe'\nmode='float'")?
+        click_on(mut m, float1)
+        click_on(mut m, float2)
+        assert wm.Platform.visible_windows() == [float2, float1]
+        hide(desk, float2)
+        m.handle(.Destroyed(float2))
+        assert m.layout.focused() == .Some(float1)
+        assert wm.Platform.foreground() == .Some(float1)
+    }
+}
+
+test "closing a normal float under a topmost window focuses the next normal float" {
+    let desk = desktop([("tile.exe", 0), ("top.exe", 50), ("float1.exe", 100), ("float2.exe", 200)], .Some(1))
+    defer discard(move desk)
+    provide { Platform.Fake(desk), std.sys.SystemFs, std.sys.SystemStdio } {
+        let (tiled, top, float1, float2) = (win(1), win(2), win(3), win(4))
+        let m = make(STILL)?
+        let _ = m.layout.focus(top)
+        let _ = m.perform(.Toggle(.OnTop))
+        float(mut m, float1)
+        float(mut m, float2)
+        assert wm.Platform.visible_windows() == [top, float2, float1, tiled]
+        hide(desk, float2)
+        m.handle(.Hidden(float2))
+        assert m.layout.focused() == .Some(float1)
+        assert wm.Platform.visible_windows() == [top, float1, tiled]
+    }
+}
+
+test "closing a background workspace's top float keeps the order on return" {
+    let desk = desktop([("tile.exe", 0), ("float1.exe", 100), ("float2.exe", 200)], .Some(1))
+    defer discard(move desk)
+    provide { Platform.Fake(desk), std.sys.SystemFs, std.sys.SystemStdio } {
+        let (tiled, float1, float2) = (win(1), win(2), win(3))
+        let m = make(STILL)?
+        float(mut m, float1)
+        float(mut m, float2)
+        assert wm.Platform.visible_windows() == [float2, float1, tiled]
+        let _ = m.perform(.Workspace(1))
+        hide(desk, float2)
+        m.handle(.Destroyed(float2))
+        let _ = m.perform(.Workspace(0))
+        assert m.layout.focused() == .Some(float1)
+        assert wm.Platform.foreground() == .Some(float1)
+        assert wm.Platform.visible_windows() == [float1, tiled]
+    }
+}
+
+test "stashing or hiding the scratchpad keeps the remaining floats above tiles" {
+    let desk = desktop([("tile.exe", 0), ("float1.exe", 100), ("float2.exe", 200)], .Some(1))
+    defer discard(move desk)
+    provide { Platform.Fake(desk), std.sys.SystemFs, std.sys.SystemStdio } {
+        let (tiled, float1, float2) = (win(1), win(2), win(3))
+        let m = make(STILL)?
+        float(mut m, float1)
+        float(mut m, float2)
+        let _ = m.perform(.ScratchpadMark)
+        assert m.layout.focused() == .Some(float1)
+        assert wm.Platform.visible_windows() == [float1, float2, tiled]
+        let _ = m.perform(.ScratchpadToggle)
+        assert m.layout.focused() == .Some(float2)
+        let _ = m.perform(.ScratchpadToggle)
+        assert m.layout.focused() == .Some(float1)
+        let order = wm.Platform.visible_windows()
+        assert (order.index_of(float1) ?? 9) < (order.index_of(tiled) ?? 0)
+    }
+}
+
+test "a setup places its open windows and saves them back" {
+    let desk = desktop([("a.exe", 0), ("b.exe", 500)], .Some(1))
+    defer discard(move desk)
+    provide { Platform.Fake(desk), std.sys.SystemFs, std.sys.Stdio.Null } {
+        let apps = "[[work]]\nexe='b.exe'\nworkspace=1\n[[work]]\nexe='a.exe'\nworkspace=2\nmode='float'"
+        let m = make_with("$STILL[setups.work]\nkey='Ctrl+Alt+1'\nsave_key='Ctrl+Alt+Shift+1'", apps)?
+        let _ = m.perform(.LoadSetup(0))
+        assert m.layout.workspace_of(win(1)) == .Some(1)
+        assert m.layout.workspace_of(win(2)) == .Some(0)
+        assert m.layout.mode(win(1)) == .Some(.Floating)
+        let _ = m.perform(.SaveSetup(0))
+        let saved = m.config.setups[0].apps.clone()
+        assert saved.len() == 2
+        assert [app.exe.clone() for app in saved].contains("a.exe")
+    }
+}
+
+test "focus keeps the tiled neighbour when no float is above it" {
+    let tiled: [wm.layout.Placement<i32>; 2] = [
+        wm.layout.Placement { window: 1, workspace: 0, rect: .Some(VIEWPORT), visible: true },
+        wm.layout.Placement { window: 2, workspace: 0, rect: .Some(VIEWPORT), visible: true },
+    ]
+    let float2: wm.layout.Placement<i32> = wm.layout.Placement { window: 2, workspace: 0, rect: .None, visible: true }
+    let float3: wm.layout.Placement<i32> = wm.layout.Placement { window: 3, workspace: 0, rect: .None, visible: true }
+    let visible: Vec<wm.layout.Placement<i32>> = [tiled[0], tiled[1], float3]
+    let nothing: Vec<i32> = []
+    let above: Vec<i32> = [1, 2, 3]
+    let between: Vec<i32> = [1, 3, 2]
+    assert next_focus(visible, .Some(2), above, false, nothing) == .Some(2)
+    // The float is between the tiles: focusing the first one doesn't bury it.
+    assert next_focus(visible, .Some(2), between, false, nothing) == .Some(1)
+    // Focus from a topmost window goes to another topmost one first.
+    let mixed: Vec<wm.layout.Placement<i32>> = [tiled[0], float2, float3]
+    let order: Vec<i32> = [3, 2, 1]
+    let top: Vec<i32> = [3]
+    assert next_focus(mixed, .Some(1), order, true, top) == .Some(3)
+}

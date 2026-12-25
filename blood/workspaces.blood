@@ -1,0 +1,581 @@
+namespace wm.layout
+
+/// A strip of tiled columns and the floating windows that sit above it.
+pub struct Workspace<W> {
+    pub strip: Strip<W>
+    pub floating: Vec<W>
+    /// The floating window that had focus when this workspace was left, which gets it back on
+    /// return.
+    pub left_focus: Option<W>
+    /// Named workspaces come from the config and stay when empty.
+    pub name: Option<str>
+}
+
+pub fn Workspace.is_empty<W: Copy + Eq + Storable>(w: Workspace<W>) -> bool {
+    w.strip.is_empty() && w.floating.is_empty()
+}
+
+/// Empty and unnamed, so nothing is lost when it goes.
+priv fn Workspace.unused<W: Copy + Eq + Storable>(w: Workspace<W>) -> bool {
+    w.is_empty() && w.name.is_none()
+}
+
+/// A window and where `Workspaces.arrange` puts it.
+@derive(Copy, Eq, Show)
+pub struct Arranged<W> {
+    pub window: W
+    pub mode: Mode
+    /// For a tiled window, `None` for the default.
+    pub width: Option<Width>
+    /// Counted from the top. Past the last workspace with windows means a new one at the bottom,
+    /// one for each distinct index, in order.
+    pub workspace: u64
+    /// For a tiled window, the column it goes right of. Without one it goes right of the window
+    /// arranged before it in that workspace, or else leftmost.
+    pub after: Option<W>
+}
+
+/// Where a window is kept. The indices are workspaces in the stack.
+@derive(Copy)
+priv enum Home {
+    Tiled(u64)
+    Floating(u64)
+    Sticky
+    OnTop
+    Scratchpad
+}
+
+/// How many windows are kept each way.
+@derive(Copy, Eq, Show)
+pub struct Counts {
+    pub tiled: u64
+    /// Floating, sticky or on top.
+    pub floating: u64
+    pub scratchpad: u64
+}
+
+/// The workspace on screen, counted from zero at the top, and how many there are with the empty one
+/// at the bottom.
+@derive(Copy, Eq, Show)
+pub struct Active {
+    pub index: u64
+    pub count: u64
+}
+
+/// A window stashed in the scratchpad or taken out of it.
+@derive(Copy, Eq, Show)
+pub struct Marked<W> {
+    pub window: W
+    pub stashed: bool
+}
+
+/// A scratchpad window that was summoned or hidden.
+@derive(Copy, Eq, Show)
+pub struct Toggled<W> {
+    pub window: W
+    pub shown: bool
+}
+
+/// A stack of workspaces with one of them on screen.
+///
+/// Named workspaces sit at the top in the config's order and always stay. Below them, the bottom
+/// workspace is always empty, so there is always somewhere new to go, and any other one disappears
+/// once it's empty and left. Workspaces are never created or deleted by hand.
+///
+/// Floating windows are tracked but never positioned: they stay wherever they are and only show or
+/// hide with their workspace.
+pub struct Workspaces<W> {
+    priv viewport: Rect
+    priv gap: i32
+    priv options: Options
+    priv stack: Vec<Workspace<W>>
+    /// The workspace on screen.
+    priv active: u64
+    /// Floating windows that show on every workspace.
+    priv sticky: Vec<W>
+    /// Sticky windows that are also kept above every other window.
+    priv on_top: Vec<W>
+    /// Stashed windows summoned floating on any workspace, in cycle order.
+    priv scratchpad: Vec<W>
+    /// The scratchpad window currently shown on the active workspace, if any.
+    priv scratchpad_shown: Option<W>
+    /// The floating window that has focus, when one does. It shows on every workspace or belongs to
+    /// the one on screen.
+    priv floating_focus: Option<W>
+}
+
+pub fn Workspaces.new<W: Copy + Eq + Storable>(viewport: Rect, gap: i32) -> Workspaces<W> {
+    let w: Workspaces<W> = Workspaces {
+        viewport,
+        gap,
+        options: Options.default(),
+        stack: [],
+        active: 0,
+        sticky: [],
+        on_top: [],
+        scratchpad: [],
+        scratchpad_shown: .None,
+        floating_focus: .None,
+    }
+    w.stack.push(w.blank(.None))
+    w
+}
+
+pub fn Workspaces.contains<W: Copy + Eq + Storable>(w: Workspaces<W>, window: W) -> bool {
+    w.home(window).is_some()
+}
+
+/// How the window is kept, or `None` if it isn't in any workspace.
+pub fn Workspaces.mode<W: Copy + Eq + Storable>(w: Workspaces<W>, window: W) -> Option<Mode> {
+    match w.home(window) {
+        .Some(.Tiled(_)) => .Some(.Tiled)
+        .Some(.Floating(_)) | .Some(.Scratchpad) => .Some(.Floating)
+        .Some(.Sticky) => .Some(.Sticky)
+        .Some(.OnTop) => .Some(.OnTop)
+        .None => .None
+    }
+}
+
+pub fn Workspaces.is_scratchpad<W: Copy + Eq + Storable>(w: Workspaces<W>, window: W) -> bool {
+    w.scratchpad.contains(window)
+}
+
+pub fn Workspaces.shown_scratchpad<W: Copy + Eq + Storable>(w: Workspaces<W>) -> Option<W> {
+    w.scratchpad_shown
+}
+
+pub fn Workspaces.counts<W: Copy + Eq + Storable>(w: Workspaces<W>) -> Counts {
+    let tiled: u64 = 0
+    let floating = w.sticky.len() + w.on_top.len()
+    for workspace in w.stack {
+        tiled += workspace.strip.columns.len()
+        floating += workspace.floating.len()
+    }
+    Counts { tiled, floating, scratchpad: w.scratchpad.len() }
+}
+
+/// Adds a window straight into the scratchpad hidden, used when restoring a saved session.
+pub fn Workspaces.add_scratchpad<W: Copy + Eq + Storable>(mut w: Workspaces<W>, window: W) {
+    let _ = w.detach(window)
+    w.scratchpad.push(window.clone())
+    w.tidy()
+}
+
+/// Moves the focused window into the scratchpad (hidden), or tiles a shown scratchpad window onto
+/// the active workspace.
+pub fn Workspaces.scratchpad_mark<W: Copy + Eq + Storable>(mut w: Workspaces<W>, width: Option<Width>) -> Option<Marked<W>> {
+    let .Some(window) = w.focused() else { return .None }
+    if w.is_scratchpad(window) {
+        let _ = w.detach(window)
+        w.insert(window, .Tiled, width)
+        return .Some(Marked { window, stashed: false })
+    }
+    w.add_scratchpad(window)
+    .Some(Marked { window, stashed: true })
+}
+
+/// Summons the next scratchpad window onto the active workspace, or hides the one currently shown
+/// and rotates it to the back of the queue.
+pub fn Workspaces.scratchpad_toggle<W: Copy + Eq + Storable>(mut w: Workspaces<W>) -> Option<Toggled<W>> {
+    if w.scratchpad_shown.take() is .Some(shown) {
+        if w.floating_focus == .Some(shown) { w.floating_focus = .None }
+        if forget(mut w.scratchpad, shown) { w.scratchpad.push(shown) }
+        return .Some(Toggled { window: shown, shown: false })
+    }
+    let .Some(next) = w.scratchpad.get_cloned(0) else { return .None }
+    w.scratchpad_shown = .Some(next)
+    w.floating_focus = .Some(next)
+    .Some(Toggled { window: next, shown: true })
+}
+
+/// The width of the window's column, or `None` if it isn't tiled.
+pub fn Workspaces.width<W: Copy + Eq + Storable>(w: Workspaces<W>, window: W) -> Option<Width> {
+    if w.home(window) is .Some(.Tiled(index)) { w.stack[index].strip.width(window) } else { .None }
+}
+
+pub fn Workspaces.active_workspace<W: Copy + Eq + Storable>(w: Workspaces<W>) -> Active {
+    Active { index: w.active, count: w.stack.len() }
+}
+
+/// The part of the screen that tiled windows fill.
+pub fn Workspaces.viewport<W: Copy + Eq + Storable>(w: Workspaces<W>) -> Rect { w.viewport }
+
+/// Update settings in place, preserving workspaces, windows, focus and widths. Widths are clamped
+/// only when the new viewport or limits require it.
+pub fn Workspaces.configure<W: Copy + Eq + Storable>(mut w: Workspaces<W>, viewport: Rect, gap: i32, move options: Options) {
+    w.viewport = viewport
+    w.gap = gap
+    for workspace in mut w.stack { workspace.strip.configure(viewport, gap, options.clone()) }
+    w.options = move options
+}
+
+/// Puts the named workspaces at the top in this order, making the missing ones empty. A workspace
+/// whose name is gone keeps its windows unnamed.
+pub fn Workspaces.name<W: Copy + Eq + Storable>(mut w: Workspaces<W>, names: Vec<str>) {
+    let was_active = w.active
+    let old: Vec<Workspace<W>> = std.mem.take(mut w.stack)
+    let old_indices: Vec<u64> = [i for i in 0..old.len()]
+    w.active = 0
+    for name in names {
+        let found = old.find_index { workspace => workspace.name == .Some(name.clone()) }
+        let blank = w.blank(.Some(name.clone()))
+        match found {
+            .Some(at) => {
+                if old_indices[at] == was_active { w.active = w.stack.len() }
+                let _ = old_indices.remove(at) ?? 0
+                w.stack.push(old.remove(at) ?? blank)
+            }
+            .None => w.stack.push(blank)
+        }
+    }
+    for i in 0..old.len() {
+        old[i].name = .None
+        if old_indices[i] == was_active { w.active = w.stack.len() + i }
+    }
+    for workspace in move old { w.stack.push(workspace) }
+    w.tidy()
+}
+
+/// The workspace with this name, counted from the top.
+pub fn Workspaces.named<W: Copy + Eq + Storable>(w: Workspaces<W>, name: str) -> Option<u64> {
+    for i in 0..w.stack.len() {
+        if w.stack[i].name is .Some(known) && known == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Each workspace's name, top to bottom.
+pub fn Workspaces.names<W: Copy + Eq + Storable>(w: Workspaces<W>) -> Vec<Option<str>> {
+    [workspace.name.clone() for workspace in w.stack]
+}
+
+/// The workspace the window belongs to, unless it's on every one.
+pub fn Workspaces.workspace_of<W: Copy + Eq + Storable>(w: Workspaces<W>, window: W) -> Option<u64> {
+    match w.home(window) {
+        .Some(.Tiled(index)) | .Some(.Floating(index)) => .Some(index)
+        _ => .None
+    }
+}
+
+/// The focused column of the workspace at `index`.
+pub fn Workspaces.column_focus<W: Copy + Eq + Storable>(w: Workspaces<W>, index: u64) -> Option<W> {
+    if index >= w.stack.len() { return .None }
+    w.stack[index].strip.focused_window()
+}
+
+/// Inactive workspaces that remembered `window` as their floating focus and will survive removing
+/// `window` (so their indices won't shift on `tidy`).
+pub fn Workspaces.left_focus_workspaces<W: Copy + Eq + Storable>(w: Workspaces<W>, window: W) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for i in 0..w.stack.len() {
+        if i == w.active || w.stack[i].left_focus != .Some(window.clone()) { continue }
+        let others = w.stack[i].strip.columns.find_index({ column => column.window != window }).is_some()
+            || w.stack[i].floating.find_index({ other => other != window }).is_some()
+        if w.stack[i].name.is_some() || others { kept.push(i) }
+    }
+    kept
+}
+
+/// Updates the floating focus remembered for an inactive workspace.
+pub fn Workspaces.set_left_focus<W: Copy + Eq + Storable>(mut w: Workspaces<W>, index: u64, window: Option<W>) {
+    if index < w.stack.len() { w.stack[index].left_focus = window.clone() }
+}
+
+/// Moves each window to its spot, adding the ones not in the layout yet, without changing which
+/// workspace is on screen. Focus only moves off a window that leaves the workspace on screen.
+pub fn Workspaces.arrange<W: Copy + Eq + Storable>(mut w: Workspaces<W>, items: Vec<Arranged<W>>) {
+    let focused = w.focused()
+    // Indices are read against the stack as it is now; moving windows out can only empty
+    // workspaces, which go once everything is placed.
+    let bottom = w.stack.len() - 1
+    let beyond = [item.workspace for item in items if item.workspace >= bottom]
+    beyond.sort()
+    beyond.dedup()
+    while w.stack.len() < bottom + beyond.len() { w.stack.push(w.blank(.None)) }
+    for item in items { let _ = w.detach(item.window) }
+
+    // The window last tiled in each workspace.
+    let last: Vec<Option<W>> = Vec.filled(w.stack.len(), .None)
+    for item in items {
+        let index = match beyond.find_index({ past => past == item.workspace }) {
+            .Some(rank) => bottom + rank
+            .None => item.workspace
+        }
+        match item.mode {
+            .Tiled => {
+                let after = if item.after.is_some() { item.after.clone() } else { last[index].clone() }
+                let column: u64 = 0
+                if after is .Some(known) && w.stack[index].strip.position(known) is .Some(position) {
+                    column = position + 1
+                }
+                w.stack[index].strip.put(column, item.window, item.width)
+                last[index] = .Some(item.window.clone())
+            }
+            .Floating => w.stack[index].floating.push(item.window.clone())
+            .Sticky => w.sticky.push(item.window.clone())
+            .OnTop => w.on_top.push(item.window.clone())
+        }
+    }
+    w.tidy()
+    if focused is .Some(window) && w.contains(window) {
+        let home = w.workspace_of(window)
+        if home.is_none() || home == .Some(w.active) { let _ = w.focus(window) }
+    }
+}
+
+pub fn Workspaces.default_width<W: Copy + Eq + Storable>(w: Workspaces<W>) -> i32 {
+    w.stack[w.active].strip.default_width()
+}
+
+/// The focused window: a floating one, or else the focused column of the workspace on screen.
+pub fn Workspaces.focused<W: Copy + Eq + Storable>(w: Workspaces<W>) -> Option<W> {
+    if w.floating_focus.is_some() { return w.floating_focus }
+    w.stack[w.active].strip.focused_window()
+}
+
+/// Adds the window to the workspace on screen and focuses it. A tiled one goes to the right of the
+/// focused column, at `width` or the default.
+pub fn Workspaces.insert<W: Copy + Eq + Storable>(mut w: Workspaces<W>, window: W, mode: Mode, width: Option<Width>) {
+    match mode {
+        .Tiled => w.stack[w.active].strip.insert(window, width)
+        .Floating => w.stack[w.active].floating.push(window.clone())
+        .Sticky => w.sticky.push(window.clone())
+        .OnTop => w.on_top.push(window.clone())
+    }
+    w.floating_focus = if mode is .Tiled { .None } else { .Some(window.clone()) }
+    w.tidy()
+}
+
+/// Returns `false` if the window isn't in any workspace.
+pub fn Workspaces.remove<W: Copy + Eq + Storable>(mut w: Workspaces<W>, window: W) -> bool {
+    let removed = w.detach(window)
+    w.tidy()
+    removed
+}
+
+/// Changes how the window is kept, bringing it to the workspace on screen with focus. See `insert`.
+/// Does nothing if it isn't in any workspace.
+pub fn Workspaces.set_mode<W: Copy + Eq + Storable>(mut w: Workspaces<W>, window: W, mode: Mode, width: Option<Width>) {
+    if w.detach(window) { w.insert(window, mode, width) }
+}
+
+/// Focuses the window, switching to its workspace. Returns `false` if it isn't in any workspace.
+pub fn Workspaces.focus<W: Copy + Eq + Storable>(mut w: Workspaces<W>, window: W) -> bool {
+    let .Some(home) = w.home(window) else { return false }
+    if home is .Tiled(index) | .Floating(index) { let _ = w.leave(index) }
+    w.floating_focus = .Some(window.clone())
+    match home {
+        .Tiled(index) => {
+            let _ = w.stack[index].strip.focus(window)
+            w.floating_focus = .None
+        }
+        .Scratchpad => { w.scratchpad_shown = .Some(window.clone()) }
+        .Floating(_) | .Sticky | .OnTop => {}
+    }
+    w.tidy()
+    true
+}
+
+/// Moves focus one column or one workspace over, wrapping round at the ends. Returns `false` when
+/// there is nowhere else to go.
+pub fn Workspaces.focus_toward<W: Copy + Eq + Storable>(mut w: Workspaces<W>, direction: Direction) -> bool {
+    match direction {
+        .Left => w.focus_column(.Back)
+        .Right => w.focus_column(.Forward)
+        .Up => w.switch(.Back)
+        .Down => w.switch(.Forward)
+    }
+}
+
+/// Switches to the workspace at `index`, counted from the top, or to the empty one at the bottom
+/// when there aren't that many. Returns `false` if it's already on screen.
+pub fn Workspaces.focus_workspace<W: Copy + Eq + Storable>(mut w: Workspaces<W>, index: u64) -> bool {
+    w.show(std.num.min(index, w.stack.len() - 1))
+}
+
+/// Moves the focused column past its neighbour, or the focused window into the next workspace, and
+/// follows it. Returns `false` when nothing moved: a floating window isn't in the row of columns.
+pub fn Workspaces.move_toward<W: Copy + Eq + Storable>(mut w: Workspaces<W>, direction: Direction) -> bool {
+    match direction {
+        .Left => w.floating_focus.is_none() && w.stack[w.active].strip.move_toward(.Back)
+        .Right => w.floating_focus.is_none() && w.stack[w.active].strip.move_toward(.Forward)
+        .Up => w.send_toward(.Back)
+        .Down => w.send_toward(.Forward)
+    }
+}
+
+/// Moves the focused window to the workspace at `index` and follows it. See `focus_workspace` for
+/// how workspaces are counted. Returns `false` when nothing moved.
+pub fn Workspaces.move_to_workspace<W: Copy + Eq + Storable>(mut w: Workspaces<W>, index: u64) -> bool {
+    w.send(std.num.min(index, w.stack.len() - 1))
+}
+
+/// See `Strip.cycle_width`. Does nothing to a floating window.
+pub fn Workspaces.cycle_width<W: Copy + Eq + Storable>(mut w: Workspaces<W>) -> bool {
+    w.floating_focus.is_none() && w.stack[w.active].strip.cycle_width()
+}
+
+/// See `Strip.resize`. Does nothing to a floating window.
+pub fn Workspaces.resize<W: Copy + Eq + Storable>(mut w: Workspaces<W>, percent: i32) -> bool {
+    w.floating_focus.is_none() && w.stack[w.active].strip.resize(percent)
+}
+
+/// See `Strip.toggle_full`. Does nothing to a floating window.
+pub fn Workspaces.toggle_full<W: Copy + Eq + Storable>(mut w: Workspaces<W>) -> bool {
+    w.floating_focus.is_none() && w.stack[w.active].strip.toggle_full()
+}
+
+/// Where every window goes. Windows on other workspaces keep their place in their own strip and
+/// aren't visible, so switching moves nothing.
+pub fn Workspaces.placements<W: Copy + Eq + Storable>(w: Workspaces<W>) -> Vec<Placement<W>> {
+    let placed: Vec<Placement<W>> = []
+    for i in 0..w.stack.len() {
+        for tiled in move w.stack[i].strip.placements(i) {
+            placed.push(Placement { visible: tiled.visible && i == w.active, ..tiled })
+        }
+        for window in w.stack[i].floating { placed.push(floated(window, i, i == w.active)) }
+    }
+    for window in w.sticky { placed.push(floated(window, w.active, true)) }
+    for window in w.on_top { placed.push(floated(window, w.active, true)) }
+    for window in w.scratchpad {
+        placed.push(floated(window, w.active, w.scratchpad_shown == .Some(window.clone())))
+    }
+    placed
+}
+
+priv fn floated<W: Copy + Eq + Storable>(window: W, workspace: u64, visible: bool) -> Placement<W> {
+    Placement { window: window.clone(), workspace, rect: .None, visible }
+}
+
+priv fn Workspaces.home<W: Copy + Eq + Storable>(w: Workspaces<W>, window: W) -> Option<Home> {
+    if w.sticky.contains(window) { return .Some(.Sticky) }
+    if w.on_top.contains(window) { return .Some(.OnTop) }
+    if w.scratchpad.contains(window) { return .Some(.Scratchpad) }
+    for i in 0..w.stack.len() {
+        if w.stack[i].strip.contains(window) { return .Some(.Tiled(i)) }
+        if w.stack[i].floating.contains(window) { return .Some(.Floating(i)) }
+    }
+    .None
+}
+
+/// Takes the window out of wherever it's kept, leaving the stack untidied. Returns `false` if it
+/// wasn't anywhere.
+priv fn Workspaces.detach<W: Copy + Eq + Storable>(mut w: Workspaces<W>, window: W) -> bool {
+    let .Some(home) = w.home(window) else { return false }
+    let _ = match home {
+        .Tiled(index) => w.stack[index].strip.remove(window)
+        .Floating(index) => forget(mut w.stack[index].floating, window)
+        .Sticky => forget(mut w.sticky, window)
+        .OnTop => forget(mut w.on_top, window)
+        .Scratchpad => {
+            if w.scratchpad_shown == .Some(window.clone()) { w.scratchpad_shown = .None }
+            forget(mut w.scratchpad, window)
+        }
+    }
+    if w.floating_focus == .Some(window.clone()) { w.floating_focus = .None }
+    true
+}
+
+/// Takes `window` out of `windows`. Returns `false` if it wasn't there.
+priv fn forget<W: Copy + Eq + Storable>(mut windows: Vec<W>, window: W) -> bool {
+    let before = windows.len()
+    windows.retain { kept => kept != window }
+    windows.len() != before
+}
+
+/// From a floating window, focus first comes back to the strip.
+priv fn Workspaces.focus_column<W: Copy + Eq + Storable>(mut w: Workspaces<W>, step: Step) -> bool {
+    if w.floating_focus.is_none() { return w.stack[w.active].strip.focus_toward(step) }
+    if w.stack[w.active].strip.is_empty() { return false }
+    w.floating_focus = .None
+    true
+}
+
+priv fn Workspaces.switch<W: Copy + Eq + Storable>(mut w: Workspaces<W>, step: Step) -> bool {
+    let .Some(target) = step.from(w.active, w.stack.len(), w.options.wrap_focus) else { return false }
+    w.show(target)
+}
+
+/// Puts the workspace at `target` on screen, with focus back on the window that had it when that
+/// workspace was left. Returns `false` if it already is.
+priv fn Workspaces.show<W: Copy + Eq + Storable>(mut w: Workspaces<W>, target: u64) -> bool {
+    if target == w.active { return false }
+    if w.leave(target) is .Some(back) {
+        // It may have moved or closed since.
+        let stays = match w.home(back) {
+            .Some(.Floating(index)) => index == target
+            .Some(.Sticky) | .Some(.OnTop) => true
+            _ => false
+        }
+        if stays { w.floating_focus = .Some(back) }
+    }
+    w.tidy()
+    true
+}
+
+/// Makes `target` the workspace on screen, remembering which floating window had focus on the one
+/// left. Any shown scratchpad window hides when leaving a workspace. Returns the one that had focus
+/// when `target` was left.
+priv fn Workspaces.leave<W: Copy + Eq + Storable>(mut w: Workspaces<W>, target: u64) -> Option<W> {
+    if target == w.active { return .None }
+    let shown = w.scratchpad_shown.take()
+    if shown.is_some() && w.floating_focus == shown { w.floating_focus = .None }
+    w.stack[w.active].left_focus = w.floating_focus.take()
+    w.active = target
+    w.stack[target].left_focus.take()
+}
+
+priv fn Workspaces.send_toward<W: Copy + Eq + Storable>(mut w: Workspaces<W>, step: Step) -> bool {
+    let .Some(target) = step.from(w.active, w.stack.len(), w.options.wrap_move) else { return false }
+    w.send(target)
+}
+
+/// Moves the focused column or floating window to the workspace at `target` and puts that one on
+/// screen. Returns `false` when it's there already, as a window that shows on every workspace
+/// always is.
+priv fn Workspaces.send<W: Copy + Eq + Storable>(mut w: Workspaces<W>, target: u64) -> bool {
+    if target == w.active { return false }
+    match w.floating_focus.clone() {
+        .None => {
+            let .Some(column) = w.stack[w.active].strip.take_focused() else { return false }
+            w.stack[target].strip.insert_column(column)
+        }
+        .Some(window) => {
+            if w.scratchpad_shown == .Some(window) {
+                w.scratchpad_shown = .None
+                let _ = forget(mut w.scratchpad, window)
+            } else if !forget(mut w.stack[w.active].floating, window) {
+                return false
+            }
+            w.stack[target].floating.push(window)
+        }
+    }
+    w.stack[target].left_focus = .None
+    w.active = target
+    w.tidy()
+    true
+}
+
+/// Drops the empty unnamed workspaces nobody is looking at and makes sure the bottom one is empty
+/// and unnamed.
+priv fn Workspaces.tidy<W: Copy + Eq + Storable>(mut w: Workspaces<W>) {
+    let active = w.active
+    let kept: Vec<Workspace<W>> = Vec.with_capacity(w.stack.len() + 1)
+    let index: u64 = 0
+    for workspace in move std.mem.take(mut w.stack) {
+        if index == active { w.active = kept.len() }
+        if index == active || !workspace.unused() { kept.push(workspace) }
+        index += 1
+    }
+    if kept.is_empty() || !kept[kept.len() - 1].unused() { kept.push(w.blank(.None)) }
+    w.stack = move kept
+}
+
+priv fn Workspaces.blank<W: Copy + Eq + Storable>(w: Workspaces<W>, move name: Option<str>) -> Workspace<W> {
+    Workspace {
+        strip: Strip.new(w.viewport, w.gap, w.options.clone()),
+        floating: [],
+        left_focus: .None,
+        name,
+    }
+}

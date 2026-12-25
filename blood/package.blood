@@ -1,0 +1,40 @@
+/// Two programs: `wm.main` is the window manager and `wm.panel.main` is `wm-bar`. The modules match the
+/// Rust ones of the same names in `src/` and `crates/bar/src/`.
+///
+/// Build them small. Nearly all their time goes to calls into Windows, so nothing gets slower:
+///
+///     blood build wm.main --release --opt z --lto full -o wm.exe
+///     blood build wm.panel.main --release --opt z --lto full -o wm-bar.exe
+Package {
+    name: "wm"
+    toolchain: "0.0.23"
+    caps: [.Env, .Fs, .Stdio, .Clock, .Scheduler]
+    deps: [Dep { name: "toml", source: .Blood }]
+    ffi: Ffi {
+        symbols: [
+            "@indirect", "wm_*",
+            "EnumWindows", "GetForegroundWindow", "GetShellWindow", "FindWindowW", "IsWindowVisible", "IsIconic", "IsZoomed",
+            "GetWindow", "GetWindowLongW", "GetWindowTextW", "GetClassNameW", "GetWindowRect", "GetWindowThreadProcessId",
+            "GetWindowPlacement", "SetWindowPlacement", "SetWindowPos", "ShowWindowAsync", "SetForegroundWindow", "SendInput",
+            "SetPropW", "GetPropW", "RemovePropW", "RegisterClassW", "CreateWindowExW", "DestroyWindow", "DefWindowProcW",
+            "ShowWindow", "GetWindowLongPtrW", "SetWindowLongPtrW", "LoadCursorW", "SetLayeredWindowAttributes",
+            "UpdateLayeredWindow", "GetModuleHandleW", "StrDupW", "LocalFree", "GetMessageW", "PeekMessageW", "DispatchMessageW",
+            "PostMessageW", "PostThreadMessageW", "RegisterWindowMessageW", "RegisterHotKey", "UnregisterHotKey", "GetKeyState",
+            "SetWinEventHook", "UnhookWinEvent", "GetSystemMetrics", "SystemParametersInfoW", "GetThreadDpiAwarenessContext", "AreDpiAwarenessContextsEqual",
+            "BeginPaint", "EndPaint", "InvalidateRect", "UpdateWindow", "FillRect", "GetStockObject", "SelectObject",
+            "SetDCBrushColor", "SetTextColor", "SetBkMode", "TextOutW", "CreateCompatibleDC", "DeleteDC", "DeleteObject",
+            "CreateDIBSection", "DwmGetWindowAttribute", "DwmSetWindowAttribute", "DwmFlush", "DwmGetCompositionTimingInfo",
+            "DwmRegisterThumbnail", "DwmUnregisterThumbnail", "DwmQueryThumbnailSourceSize", "DwmUpdateThumbnailProperties",
+            "CoInitializeEx", "CoCreateInstance", "ShellExecuteW", "GetLastError", "CloseHandle", "GetCurrentProcessId", "GetCurrentThreadId", "SetConsoleCtrlHandler", "CreateEventW", "OpenProcess",
+            "QueryFullProcessImageNameW", "GetFullPathNameW", "FormatMessageW", "SetEvent", "WaitForMultipleObjects",
+            "FindFirstChangeNotificationW", "FindNextChangeNotification", "FindCloseChangeNotification", "CreateFileMappingW",
+            "OpenFileMappingW", "MapViewOfFile", "UnmapViewOfFile", "RegisterRawInputDevices", "GetRawInputData",
+            "GetRawInputDeviceInfoW", "HidP_GetCaps", "HidP_GetValueCaps", "HidP_GetUsageValue", "HidP_GetUsages",
+            "SHAppBarMessage", "SetTimer", "KillTimer", "PostQuitMessage", "MsgWaitForMultipleObjectsEx", "GetLocalTime",
+            "GetSystemTimes", "GlobalMemoryStatusEx", "GetDC", "ReleaseDC", "CreateCompatibleBitmap", "BitBlt", "CreateFontW",
+            "GetTextFaceW", "GetTextExtentPoint32W", "DrawTextW", "EnumFontFamiliesExW", "GetPixel", "GetFontData",
+            "ImmDisableIME",
+        ]
+        windows: Link { libs: ["user32", "gdi32", "imm32", "ole32", "shell32", "shlwapi", "dwmapi", "hid"] }
+    }
+}

@@ -1,0 +1,54 @@
+namespace wm.thumbnail
+
+priv fn at(x: i32, y: i32, width: i32, height: i32) -> wm.layout.Rect { wm.layout.Rect { x, y, width, height } }
+
+test "the frame crop keeps its origin when the source moves or resizes" {
+    let outer = at(93, 100, 514, 407)
+    let frame = at(100, 100, 500, 400)
+    let insets = Insets.capture(wm.win.Point { x: 514, y: 407 }, outer, frame)
+    assert Insets.source(insets, wm.win.Point { x: 514, y: 407 }) == at(7, 0, 500, 400)
+    assert Insets.source(insets, wm.win.Point { x: 614, y: 407 }) == at(7, 0, 600, 400)
+    // A picture already trimmed to the visible frame must not be cropped twice.
+    assert Insets.capture(wm.win.Point { x: 500, y: 400 }, outer, frame) == Insets {}
+}
+
+test "mapping the whole source keeps border offsets and a part-hidden window's scale" {
+    let clip = at(0, 0, 100, 200)
+    let source = at(8, 0, 1000, 2000)
+    let size = wm.win.Point { x: 1016, y: 2008 }
+    let Some(dest) = destination(at(-50, 0, 100, 200), clip, source, size) else { assert false; return }
+    assert dest.x == -51
+    assert dest.width == 102
+    assert destination(at(100, 0, 100, 200), clip, source, size) == .None
+    assert destination(at(0, 0, 0, 200), clip, source, size) == .None
+    let visible = at(0, 0, 506, 353)
+    let whole = destination(visible, visible, at(7, 0, 506, 353), wm.win.Point { x: 520, y: 360 })
+    assert whole == .Some(at(-7, 0, 520, 360))
+}
+
+test "a picture's size is asked for again only once its window has been resized" {
+    provide { wm.Win } {
+        wm.win.register("wm.thumbnail.test", wm.win.Class { procedure: wm.Win.inert().raw() })?
+        let area = wm.layout.Rect { width: 300, height: 200 }
+        let surface = wm.win.create("wm.thumbnail.test", "surface", wm.win.WS_EX_TOOLWINDOW, area, 0)?
+        let window = wm.win.create("wm.thumbnail.test", "source", wm.win.WS_EX_TOOLWINDOW, area, 0)?
+        // Windows only has pictures of windows that are shown, and cloaked is enough.
+        let _ = wm.Win.dwm_set(window.handle, wm.win.DWMWA_CLOAK, [1i32], 4)
+        let _ = wm.Win.show(window.handle, wm.win.SW_SHOWNOACTIVATE)
+        let .Some(picture) = Thumbnail.new(surface, window) else { assert false; return }
+        assert picture.steady && picture.size == wm.win.Point { x: 300, y: 200 }
+
+        picture.draw(at(10, 0, 300, 200), area)
+        assert picture.steady && picture.place == .Some(at(10, 0, 300, 200))
+        picture.draw(at(400, 0, 300, 200), area)
+        assert picture.place == .None
+
+        let _ = wm.Win.set_position(window.handle, 0, 50, 50, 320, 200, wm.win.SWP_NOACTIVATE | wm.win.SWP_NOZORDER)
+        let size = wm.win.Point {}
+        let _ = wm.Win.thumbnail_size(picture.handle, mut size)
+        assert picture.measure() == .Some(size) && !picture.steady
+        picture.close()
+        let _ = wm.Win.destroy_window(window.handle)
+        let _ = wm.Win.destroy_window(surface.handle)
+    }
+}

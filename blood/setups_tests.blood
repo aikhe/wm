@@ -1,0 +1,41 @@
+namespace wm.setups
+
+priv fn refusal(app: App, names: Option<Vec<str>>) -> str {
+    try {
+        let _ = App.check(app.clone(), names)?
+        ""
+    } catch { wm.Invalid { message } => message }
+}
+
+test "exe comes from run and matching ignores its case" {
+    let app = App.check(App { run: .Some("C:\\Program Files\\Mozilla Firefox\\firefox.exe") }, .None)?
+    assert app.exe == "firefox.exe"
+    assert app.matches("Firefox.EXE", "MozillaWindowClass", "Tab")
+    assert refusal(App {}, .None) == "needs an exe or a run"
+    let named = App { exe: "a.exe", workspace: .Some(.Name("web")) }
+    assert refusal(named, .Some([])) == "unknown workspace `web`"
+    // Saved setups aren't held to names.
+    assert refusal(named, .None) == ""
+}
+
+test "saved setups render as TOML they are read back from" {
+    let app = App {
+        exe: "wezterm-gui.exe",
+        class: .Some("org.wezfurlong.wezterm"),
+        title_contains: .Some("a \"quote\"\n\u{7f}\u{85} é"),
+        run: .Some("C:\\Program Files\\WezTerm\\wezterm-gui.exe"),
+        workspace: .Some(.Number(3)),
+        mode: .Some(.Tiled),
+        width: .Some(1264),
+        full_width: .Some(true),
+    }
+    let text = render([
+        Setup { name: "my setup", apps: [app.clone()], saved: true },
+        Setup { name: "written", apps: [app.clone()], saved: false },
+    ])
+    assert text.contains("title_contains = \"a \\\"quote\\\"\\u000A\\u007F\\u0085 é\"\n")
+    let read = wm.decode.table(wm.decode.document(text)?, "")?
+    assert read.len() == 1
+    assert read[0].key == "my setup"
+    assert read_apps(read[0].value, "apps")? == [app]
+}

@@ -1,0 +1,443 @@
+/// User-authored settings, separate from automatically remembered app state.
+namespace wm.config
+
+priv struct Document {
+    workspaces: Vec<str>
+    layout: Layout
+    behavior: Behavior
+    overview: Overview
+    gestures: Gestures
+    animations: wm.animation.Animations
+    hotkeys: std.BTreeMap<str, Vec<str>>
+    agent_allow: Vec<str>
+    window_rules: Vec<WindowRule>
+    setups: std.BTreeMap<str, SetupDocument>
+}
+
+priv struct SetupDocument {
+    key: Vec<str>
+    /// `None` when the setup has no save key, which differs from a blank one.
+    save_key: Option<Vec<str>>
+    /// Without these, the apps come from setups.toml.
+    apps: Option<Vec<wm.setups.App>>
+}
+
+@derive(Eq, Show)
+pub struct Layout {
+    pub gap: i32
+    priv default_width: str
+    priv width_presets: Vec<str>
+    priv min_width_percent: i32
+    pub resize_step_percent: i32
+    priv reserved_top: i32
+    priv reserved_bottom: i32
+    priv reserved_left: i32
+    priv reserved_right: i32
+}
+
+pub fn Layout.default() -> Layout {
+    Layout {
+        gap: 8,
+        default_width: "1/2",
+        width_presets: ["1/3", "1/2", "2/3"],
+        min_width_percent: 10,
+        resize_step_percent: 10,
+        reserved_top: 0,
+        reserved_bottom: 0,
+        reserved_left: 0,
+        reserved_right: 0,
+    }
+}
+
+@derive(Eq, Show)
+pub struct Behavior {
+    pub wrap_focus: bool
+    pub wrap_move: bool
+    pub remember_modes: bool
+    pub remember_widths: bool
+    pub remember_workspaces: bool
+    pub float_dialogs: bool
+    pub floating_above_tiled: bool
+    pub log_events: bool
+    priv startup_setup: str
+}
+
+pub fn Behavior.default() -> Behavior {
+    Behavior {
+        wrap_focus: true,
+        wrap_move: true,
+        remember_modes: true,
+        remember_widths: true,
+        remember_workspaces: true,
+        float_dialogs: true,
+        floating_above_tiled: false,
+        log_events: true,
+        startup_setup: "",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Overview {
+    priv background: str
+    priv workspace: str
+    priv active_workspace: str
+    priv card: str
+    priv highlight: str
+    pub highlight_width: i32
+    priv margin: str
+    priv row_gap: str
+    priv max_row_height: str
+    pub bare_hotkeys: bool
+    pub arrow_keys: bool
+    pub enter_escape_close: bool
+}
+
+pub fn Overview.default() -> Overview {
+    Overview {
+        background: "#000000",
+        workspace: "#202020",
+        active_workspace: "#404040",
+        card: "#606060",
+        highlight: "#FFFFFF",
+        highlight_width: 3,
+        margin: "1/20",
+        row_gap: "1/40",
+        max_row_height: "1/3",
+        bare_hotkeys: true,
+        arrow_keys: true,
+        enter_escape_close: true,
+    }
+}
+
+/// Colors are Win32 `COLORREF`s, which hold blue in the high byte.
+@derive(Copy, Eq, Show)
+pub struct OverviewStyle {
+    pub background: u32
+    pub workspace: u32
+    pub active_workspace: u32
+    pub card: u32
+    pub highlight: u32
+    pub highlight_width: i32
+    pub margin: wm.layout.Fraction
+    pub row_gap: wm.layout.Fraction
+    pub max_row_height: wm.layout.Fraction
+}
+
+@derive(Copy, Eq, Show)
+pub struct Gestures {
+    pub enabled: bool = false
+    pub fingers: u32 = 3
+    pub natural: bool = true
+    pub horizontal: bool = true
+    pub vertical: bool = true
+    pub threshold_percent: i32 = 15
+    pub sensitivity: i32 = 100
+}
+
+priv struct WindowRule {
+    exe: Option<str> = .None
+    class: Option<str> = .None
+    title_contains: Option<str> = .None
+    mode: Option<wm.setups.RuleMode> = .None
+    width: Option<i32> = .None
+    full_width: Option<bool> = .None
+    workspace: Option<wm.setups.Spot> = .None
+    focus: Option<bool> = .None
+}
+
+/// How a window joins the layout.
+@derive(Eq, Show)
+pub struct Joining {
+    pub rule: wm.rules.Rule
+    /// `None` for the workspace on screen.
+    pub workspace: Option<wm.setups.Spot>
+    /// Whether the view follows it there and it keeps the keyboard.
+    pub focus: bool
+}
+
+pub struct Config {
+    pub workspaces: Vec<str>
+    pub layout: Layout
+    pub behavior: Behavior
+    pub overview: Overview
+    pub gestures: Gestures
+    pub animations: wm.animation.Animations
+    pub options: wm.layout.Options
+    pub style: OverviewStyle
+    pub bindings: Vec<wm.bindings.Binding>
+    pub agent_allow: Vec<wm.bindings.Action>
+    pub setups: Vec<wm.setups.Setup>
+    pub startup_setup: Option<u64>
+    priv window_rules: Vec<WindowRule>
+}
+
+/// `saved` is setups.toml, which holds the apps of setups that don't list them in the config.
+pub fn Config.parse_with(text: str, saved: str) -> Config fails { wm.Invalid } {
+    let document = read_document(wm.decode.document(text)?)?
+    let saved_apps = read_saved(saved) catch {
+        wm.Invalid { message } => fail invalid("setups.toml: $message")
+    }
+    let Document { workspaces, layout, behavior, overview, gestures, animations, hotkeys, agent_allow: allowed, window_rules, setups: setup_documents } = move document
+
+    let seen: Vec<str> = []
+    for name in workspaces {
+        if wm.text.trim(name).is_empty() || seen.contains(name) {
+            fail invalid("workspaces: `$name` must be nonempty and unique")
+        }
+        seen.push(name.clone())
+    }
+    animations.validate()?
+    let options = check_layout(layout, behavior)?
+    let style = check_overview(overview)?
+    if gestures.fingers < 3 || gestures.fingers > 4 { fail invalid("gestures.fingers must be 3 or 4") }
+    range("gestures.threshold_percent", gestures.threshold_percent, 5, 60)?
+    range("gestures.sensitivity", gestures.sensitivity, 20, 400)?
+    for i in 0..window_rules.len() { check_rule(window_rules[i], i, workspaces)? }
+
+    let setups: Vec<wm.setups.Setup> = []
+    let setup_keys: Vec<wm.bindings.Keys> = []
+    for (name, setup) in setup_documents.entries_cloned() {
+        let label = "setups.$name"
+        if setup.apps.is_some() && setup.save_key.is_some() {
+            fail invalid("$label: save_key needs the apps to live in setups.toml; remove apps")
+        }
+        let kept = setup.apps.is_none()
+        let names: Option<Vec<str>> = if kept { .None } else { .Some(workspaces.clone()) }
+        let listed = setup.apps ?? (saved_apps.get_cloned(name) ?? [])
+        let apps: Vec<wm.setups.App> = []
+        for app in listed {
+            let checked = wm.setups.App.check(app.clone(), names) catch {
+                wm.Invalid { message } => fail invalid("$label.apps[${apps.len()}]: $message")
+            }
+            apps.push(checked)
+        }
+        let index = setups.len()
+        setup_keys.push(wm.bindings.Keys { label: "$label.key", texts: setup.key.clone(), action: .LoadSetup(index) })
+        if setup.save_key is .Some(texts) {
+            setup_keys.push(wm.bindings.Keys { label: "$label.save_key", texts: texts.clone(), action: .SaveSetup(index) })
+        }
+        setups.push(wm.setups.Setup { name: name.clone(), apps, saved: kept })
+    }
+    let startup_setup: Option<u64> = .None
+    if !behavior.startup_setup.is_empty() {
+        startup_setup = setups.find_index { setup => setup.name == behavior.startup_setup }
+        if startup_setup.is_none() { fail invalid("behavior.startup_setup: unknown setup `${behavior.startup_setup}`") }
+    }
+    let bindings = wm.bindings.compile(hotkeys, setup_keys)?
+    let agent_allow: Vec<wm.bindings.Action> = []
+    for name in allowed {
+        let .Some(index) = wm.bindings.action_index(name) else { fail invalid("unknown agent.allow action `$name`") }
+        let action = wm.bindings.DEFAULTS[index].2
+        if agent_allow.contains(action) { fail invalid("duplicate agent.allow action `$name`") }
+        agent_allow.push(action)
+    }
+    Config {
+        workspaces,
+        layout,
+        behavior,
+        overview,
+        gestures,
+        animations,
+        options,
+        style,
+        bindings,
+        agent_allow,
+        setups,
+        startup_setup,
+        window_rules,
+    }
+}
+
+/// Reject impossible geometry before committing any part of a reload.
+pub fn Config.viewport(c: Config, work_area: wm.layout.Rect) -> wm.layout.Rect fails { wm.Invalid } {
+    let viewport = wm.layout.Rect {
+        x: work_area.x + c.layout.reserved_left,
+        y: work_area.y + c.layout.reserved_top,
+        width: work_area.width - c.layout.reserved_left - c.layout.reserved_right,
+        height: work_area.height - c.layout.reserved_top - c.layout.reserved_bottom,
+    }
+    let width = viewport.width - 2 * c.layout.gap
+    if width < 1
+        || viewport.height - 2 * c.layout.gap < 1
+        || viewport.width * c.layout.min_width_percent / 100 > width {
+        fail invalid("layout gaps/reserved space leave too little room in the monitor's work area")
+    }
+    viewport
+}
+
+/// How a window joins, or `None` to leave it alone. `opening` is the default mode of its kind.
+pub fn Config.resolve_rule(
+    c: Config,
+    exe: str,
+    class: str,
+    title: str,
+    move learned: wm.rules.Rule,
+    opening: wm.layout.Mode,
+    default_pixels: i32,
+) -> Option<Joining> {
+    if !c.behavior.remember_modes { learned.mode = opening }
+    if !c.behavior.remember_widths { learned.width = .None }
+    // A workspace no longer named is forgotten.
+    let workspace: Option<wm.setups.Spot> = .None
+    if learned.workspace.take() is .Some(name) && c.behavior.remember_workspaces && c.workspaces.contains(name) {
+        workspace = .Some(.Name(name))
+    }
+    for rule in c.window_rules {
+        if !rule.matches(exe, class, title) { continue }
+        if rule.mode is .Some(mode) {
+            let .Some(kept) = mode.mode() else { return .None }
+            learned.mode = kept
+        }
+        learned.width = wm.setups.complete_width(rule.width, rule.full_width, learned.width, default_pixels)
+        if rule.workspace.is_some() { workspace = rule.workspace.clone() }
+        return .Some(Joining { rule: learned, workspace, focus: rule.focus ?? true })
+    }
+    .Some(Joining { rule: learned, workspace, focus: true })
+}
+
+priv fn WindowRule.matches(r: WindowRule, exe: str, class: str, title: str) -> bool {
+    if r.exe is .Some(name) && !std.text.eq_ignore_ascii_case(name, exe) { return false }
+    if r.class is .Some(name) && name != class { return false }
+    if r.title_contains is .Some(part) { title.contains(part) } else { true }
+}
+
+priv fn invalid(message: str) -> wm.Invalid { wm.Invalid { message: message.clone() } }
+
+priv fn check_layout(layout: Layout, behavior: Behavior) -> wm.layout.Options fails { wm.Invalid } {
+    range("layout.gap", layout.gap, 0, 10000)?
+    range("layout.min_width_percent", layout.min_width_percent, 1, 90)?
+    range("layout.resize_step_percent", layout.resize_step_percent, 1, 100)?
+    range("layout.reserved_top", layout.reserved_top, 0, 100000)?
+    range("layout.reserved_bottom", layout.reserved_bottom, 0, 100000)?
+    range("layout.reserved_left", layout.reserved_left, 0, 100000)?
+    range("layout.reserved_right", layout.reserved_right, 0, 100000)?
+    if layout.width_presets.is_empty() || layout.width_presets.len() > 32 {
+        fail invalid("layout.width_presets must contain 1 to 32 fractions")
+    }
+    let widths: Vec<wm.layout.Fraction> = []
+    for text in layout.width_presets { widths.push(fraction("layout.width_presets", text, false)?) }
+    for i in 1..widths.len() {
+        let (a, b) = (widths[i - 1], widths[i])
+        if a.numerator.to_i64() * b.denominator.to_i64() >= b.numerator.to_i64() * a.denominator.to_i64() {
+            fail invalid("layout.width_presets must be strictly increasing")
+        }
+    }
+    wm.layout.Options {
+        widths,
+        default_width: fraction("layout.default_width", layout.default_width, false)?,
+        min_width_percent: layout.min_width_percent,
+        wrap_focus: behavior.wrap_focus,
+        wrap_move: behavior.wrap_move,
+    }
+}
+
+priv fn check_overview(overview: Overview) -> OverviewStyle fails { wm.Invalid } {
+    range("overview.highlight_width", overview.highlight_width, 0, 20)?
+    let style = OverviewStyle {
+        background: color("overview.background", overview.background)?,
+        workspace: color("overview.workspace", overview.workspace)?,
+        active_workspace: color("overview.active_workspace", overview.active_workspace)?,
+        card: color("overview.card", overview.card)?,
+        highlight: color("overview.highlight", overview.highlight)?,
+        highlight_width: overview.highlight_width,
+        margin: fraction("overview.margin", overview.margin, true)?,
+        row_gap: fraction("overview.row_gap", overview.row_gap, true)?,
+        max_row_height: fraction("overview.max_row_height", overview.max_row_height, false)?,
+    }
+    if style.margin.numerator * 2 >= style.margin.denominator { fail invalid("overview.margin must be less than 1/2") }
+    style
+}
+
+priv fn check_rule(rule: WindowRule, index: u64, workspaces: Vec<str>) fails { wm.Invalid } {
+    let conditions = [rule.exe.clone(), rule.class.clone(), rule.title_contains.clone()]
+    let given: u64 = 0
+    for condition in conditions {
+        if condition is .Some(value) {
+            if wm.text.trim(value).is_empty() { fail invalid("window_rules[$index] needs nonempty match conditions") }
+            given += 1
+        }
+    }
+    if given == 0 { fail invalid("window_rules[$index] needs nonempty match conditions") }
+    let sizing = rule.width.is_some() || rule.full_width.is_some()
+    let placing = rule.workspace.is_some() || rule.focus.is_some()
+    if rule.mode.is_none() && !sizing && !placing {
+        fail invalid("window_rules[$index] needs a mode, width, full_width, workspace, or focus")
+    }
+    if rule.width is .Some(width) { range("window_rules[$index].width", width, 1, 100000)? }
+    if rule.mode == .Some(.Ignore) && (sizing || placing) {
+        fail invalid("window_rules[$index]: ignore cannot specify a width, workspace, or focus")
+    }
+    wm.setups.check_spot(rule.workspace, .Some(workspaces.clone())) catch {
+        wm.Invalid { message } => fail invalid("window_rules[$index]: $message")
+    }
+}
+
+pub fn range(name: str, value: i32, min: i32, max: i32) fails { wm.Invalid } {
+    if value < min || value > max { fail invalid("$name must be between $min and $max") }
+}
+
+priv fn fraction(name: str, text: str, zero: bool) -> wm.layout.Fraction fails { wm.Invalid } {
+    let parts = text.split("/")
+    if parts.len() == 2 {
+        // A part that isn't a number is out of range too.
+        let numerator = wm.text.int(wm.text.trim(parts[0])) ?? -1
+        let denominator = wm.text.int(wm.text.trim(parts[1])) ?? 0
+        let least = if zero { 0 } else { 1 }
+        if denominator >= 1 && denominator <= 10000 && numerator >= least && numerator <= denominator {
+            return wm.layout.Fraction { numerator, denominator }
+        }
+    }
+    let from = if zero { "0" } else { ">0" }
+    fail invalid("$name: `$text` must be a fraction $from..1, e.g. \"1/2\" (denominator 1..10000)")
+}
+
+/// A `#RRGGBB` color as Win32 takes it.
+pub fn color(name: str, text: str) -> u32 fails { wm.Invalid } {
+    let bytes: [u8] = text
+    if bytes.len != 7 || bytes[0] != '#' { fail invalid("$name must be a #RRGGBB color") }
+    let color: u32 = 0
+    for i in 0..3 {
+        let .Some(high) = hex_digit(bytes[1 + 2 * i]) else { fail invalid("$name must be a #RRGGBB color") }
+        let .Some(low) = hex_digit(bytes[2 + 2 * i]) else { fail invalid("$name must be a #RRGGBB color") }
+        color |= (high * 16 + low) << (8 * i).to_u32()
+    }
+    color
+}
+
+priv fn hex_digit(byte: u8) -> Option<u32> {
+    if byte >= '0' && byte <= '9' { return .Some((byte - '0').to_u32()) }
+    let lower = byte | 0x20
+    if lower >= 'a' && lower <= 'f' { .Some((lower - 'a').to_u32() + 10) } else { .None }
+}
+
+pub fn default_path() -> str needs { std.sys.Env } fails { wm.Invalid } {
+    let .Some(path) = wm.files.data_path("config.toml") else {
+        fail invalid("APPDATA is unset; provide --config PATH")
+    }
+    path
+}
+
+/// Create once, without truncating an existing user's file. Returns `false` if there is one.
+pub fn init(path: str) -> bool needs { std.sys.Fs } fails { wm.Invalid } { wm.files.create(path, DEFAULT_CONFIG)? }
+
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { wm.Invalid } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail invalid("$path: $kind")
+        Malformed { .. } => fail invalid("$path: not valid UTF-8")
+    }
+}
+
+/// The config and setups.toml beside it.
+@derive(Eq)
+pub struct Texts {
+    pub config: str
+    pub setups: str
+}
+
+/// Reads both files. setups.toml may not exist yet.
+pub fn read_all(path: str) -> Texts needs { std.sys.Fs } fails { wm.Invalid } {
+    let saved = wm.setups.path(path)
+    let missing = !(std.sys.Fs.exists(saved) ?? true)
+    let setups = if missing { "" } else { read(saved)? }
+    Texts { config: read(path)?, setups }
+}

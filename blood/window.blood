@@ -1,0 +1,284 @@
+/// Windows, usually owned by another process. Nothing here waits on the owning app, so a hung one can't
+/// stall the manager.
+namespace wm.window
+
+@derive(Copy, Eq, Show)
+pub struct Window { pub handle: u64 }
+
+/// A window's position and state at a moment when the layout wasn't placing it: Windows'
+/// `WINDOWPLACEMENT`.
+@repr(C) @derive(Copy, Eq)
+pub struct Snapshot {
+    pub length: u32 = 44
+    pub flags: u32 = 0
+    pub show: u32 = 0
+    pub minimized: wm.win.Point = wm.win.Point {}
+    pub maximized: wm.win.Point = wm.win.Point {}
+    pub normal: wm.win.Bounds = wm.win.Bounds {}
+}
+
+@c_fn("wm_collect")
+pub fn collect(hwnd: u64, mut found: wm.win.Found) -> i32 {
+    provide { wm.Win } {
+        if wm.Win.is_visible(hwnd) != 0 && found.count < wm.win.MOST_WINDOWS {
+            found.handles[found.count.to_u64()] = hwnd
+            found.count += 1
+        }
+    }
+    1
+}
+
+/// Every visible top-level window, in z-order from the top.
+pub fn visible() -> Vec<Window> needs { wm.Win } {
+    let found = wm.win.Found { handles: [0; 1024], count: 0, pad: 0 }
+    let _ = wm.Win.enum_windows(wm.Win.collect(), mut found)
+    [Window { handle: found.handles[i] } for i in 0..found.count.to_u64()]
+}
+
+/// The desktop itself, which can hold focus when no window should.
+pub fn desktop() -> Window needs { wm.Win } { Window { handle: wm.Win.shell_window() } }
+
+/// The window the user is typing into, if any.
+pub fn foreground() -> Option<Window> needs { wm.Win } {
+    let handle = wm.Win.foreground()
+    if handle == 0 { .None } else { .Some(Window { handle }) }
+}
+
+/// Stops Windows fading or zooming the window as it shows and hides. For our own windows, which
+/// animate what's on them themselves.
+pub fn Window.disable_native_transitions(w: Window) needs { wm.Win } {
+    let _ = wm.Win.dwm_set(w.handle, wm.win.DWMWA_TRANSITIONS_FORCEDISABLED, [1i32], 4)
+}
+
+pub fn Window.is_visible(w: Window) -> bool needs { wm.Win } { wm.Win.is_visible(w.handle) != 0 }
+
+pub fn Window.info(w: Window) -> Info needs { wm.Win } {
+    let owner: u32 = 4
+    Info {
+        title: w.title(),
+        class: w.class(),
+        bounds: w.bounds(),
+        visible: w.is_visible(),
+        cloaked: w.cloaked(),
+        minimized: wm.Win.is_minimized(w.handle) != 0,
+        owned: wm.Win.related(w.handle, owner) != 0,
+        style: wm.Win.style(w.handle, wm.win.GWL_STYLE),
+        ex_style: wm.Win.style(w.handle, wm.win.GWL_EXSTYLE),
+    }
+}
+
+/// Whether Windows is keeping the window off the screen right now, whoever asked it to. Windows shows
+/// a cloaked window again by itself once it takes the keyboard.
+pub fn Window.cloaked(w: Window) -> bool needs { wm.Win } {
+    let value: [i32; 1] = [0]
+    wm.Win.dwm_get(w.handle, wm.win.DWMWA_CLOAKED, mut value, 4) >= 0 && value[0] != 0
+}
+
+pub fn Window.title(w: Window) -> str needs { wm.Win } {
+    let buffer: [u16; 256] = [0; 256]
+    let length = wm.Win.title(w.handle, mut buffer, 256)
+    wm.win.narrow(buffer, std.num.max(length, 0).to_u64())
+}
+
+/// The window class its app registered, the same for every such window.
+pub fn Window.class(w: Window) -> str needs { wm.Win } {
+    let buffer: [u16; 256] = [0; 256]
+    let length = wm.Win.class(w.handle, mut buffer, 256)
+    wm.win.narrow(buffer, std.num.max(length, 0).to_u64())
+}
+
+/// Why this window is left out of the layout, or `None` if it's tiled.
+pub fn Window.skip(w: Window, info: Info) -> Option<Skip> needs { wm.Win } {
+    if info.skip() is .Some(reason) { return .Some(reason) }
+    // Asked last because, unlike the rest, it sends the window a request.
+    if w.refuses_moves() { .Some(.Elevated) } else { .None }
+}
+
+/// Whether Windows blocks us from moving it, as it does for the windows of elevated apps when we
+/// aren't elevated ourselves.
+priv fn Window.refuses_moves(w: Window) -> bool needs { wm.Win } {
+    let access_denied: u32 = 5
+    let nothing = wm.win.SWP_ASYNCWINDOWPOS | wm.win.SWP_NOACTIVATE | wm.win.SWP_NOMOVE | wm.win.SWP_NOSIZE | wm.win.SWP_NOZORDER
+    wm.Win.set_position(w.handle, 0, 0, 0, 0, 0, nothing) == 0 && wm.Win.last_error() == access_denied
+}
+
+/// The file name of the owning program, or `None` if it can't be opened.
+pub fn Window.exe(w: Window) -> Option<str> needs { wm.Win } {
+    let .Some(path) = w.exe_path() else { return .None }
+    .Some(wm.files.name_of(path))
+}
+
+/// The full path of the owning program.
+pub fn Window.exe_path(w: Window) -> Option<str> needs { wm.Win } {
+    let id: u32 = 0
+    let _ = wm.Win.owner_of(w.handle, mut id)
+    let query_limited: u32 = 0x1000
+    let process = wm.Win.open_process(query_limited, 0, id)
+    if process == 0 { return .None }
+    let buffer: [u16; 1024] = [0; 1024]
+    let length: u32 = 1024
+    let read = wm.Win.process_path(process, 0, mut buffer, mut length)
+    let _ = wm.Win.close_handle(process)
+    if read == 0 { .None } else { .Some(wm.win.narrow(buffer, length.to_u64())) }
+}
+
+/// Moves the window so its visible frame fills `rect`.
+///
+/// Returns `false` for a maximized window. It gets restored, but its frame can't be measured until
+/// the app has done that, so place it again later.
+pub fn Window.place(w: Window, rect: wm.layout.Rect) -> bool needs { wm.Win } {
+    let maximized = wm.Win.is_maximized(w.handle) != 0
+    if maximized { let _ = wm.Win.show_later(w.handle, wm.win.SW_SHOWNOACTIVATE) }
+
+    // Windows carry an invisible resize border outside the frame, and it's that outer edge that
+    // gets positioned.
+    let outer = wm.win.Bounds {}
+    if wm.Win.outer_bounds(w.handle, mut outer) == 0 { return true }
+    let frame = w.frame() ?? outer
+    let (left, top) = (frame.left - outer.left, frame.top - outer.top)
+    let (right, bottom) = (outer.right - frame.right, outer.bottom - frame.bottom)
+    // Fails only if the window is gone, and an event will tell us that.
+    let _ = wm.Win.set_position(
+        w.handle,
+        0,
+        rect.x - left,
+        rect.y - top,
+        rect.width + left + right,
+        rect.height + top + bottom,
+        wm.win.SWP_ASYNCWINDOWPOS | wm.win.SWP_NOACTIVATE | wm.win.SWP_NOZORDER,
+    )
+    !maximized
+}
+
+pub fn Window.topmost(w: Window) -> bool needs { wm.Win } {
+    wm.Win.style(w.handle, wm.win.GWL_EXSTYLE) & wm.win.WS_EX_TOPMOST != 0
+}
+
+pub fn Window.place_behind(w: Window, other: Window) needs { wm.Win } { w.reorder(other.handle) }
+
+/// Keeps the window above every ordinary window, or stops doing so.
+pub fn Window.set_topmost(w: Window, topmost: bool) needs { wm.Win } {
+    w.reorder(if topmost { wm.win.HWND_TOPMOST } else { wm.win.HWND_NOTOPMOST })
+}
+
+/// Changes the window's place in the z-order and nothing else about it.
+priv fn Window.reorder(w: Window, after: u64) needs { wm.Win } {
+    let flags = wm.win.SWP_ASYNCWINDOWPOS | wm.win.SWP_NOACTIVATE | wm.win.SWP_NOMOVE | wm.win.SWP_NOSIZE
+    let _ = wm.Win.set_position(w.handle, after, 0, 0, 0, 0, flags)
+}
+
+/// Asks the app to close the window, as its close button would.
+pub fn Window.close(w: Window) needs { wm.Win } {
+    let _ = wm.Win.post_message(w.handle, wm.win.WM_CLOSE, 0, 0)
+}
+
+/// Makes this the foreground window.
+pub fn Window.focus(w: Window) needs { wm.Win } {
+    // Windows only lets a process take the foreground just after it has received input, so send
+    // ourselves an empty mouse event first.
+    let _ = wm.Win.send_input(1, wm.win.Input {}, wm.win.INPUT_BYTES)
+    let _ = wm.Win.set_foreground(w.handle)
+}
+
+pub fn Window.snapshot(w: Window) -> Option<Snapshot> needs { wm.Win } {
+    let snapshot = Snapshot {}
+    if wm.Win.placement(w.handle, mut snapshot) == 0 { .None } else { .Some(snapshot) }
+}
+
+/// Puts the window back where `saved` had it. A window that has since been hidden or minimized stays
+/// that way and returns there when next shown.
+pub fn Window.restore(w: Window, saved: Snapshot) needs { wm.Win } {
+    let show = if !w.is_visible() {
+        wm.win.SW_HIDE
+    } else if wm.Win.is_minimized(w.handle) != 0 {
+        wm.win.SW_SHOWMINNOACTIVE
+    } else if saved.show == wm.win.SW_SHOWMAXIMIZED.to_u32() {
+        wm.win.SW_SHOWMAXIMIZED
+    } else {
+        wm.win.SW_SHOWNOACTIVATE
+    }
+    let without_waiting: u32 = 4
+    let _ = wm.Win.set_placement(w.handle, Snapshot { show: show.to_u32(), flags: saved.flags | without_waiting, ..saved })
+}
+
+/// Where the window's visible frame is on screen, or an empty rectangle if it can't be measured.
+pub fn Window.bounds(w: Window) -> wm.layout.Rect needs { wm.Win } { (w.frame() ?? wm.win.Bounds {}).rect() }
+
+/// Where the picture of a window whose frame is `actual` belongs on the desktop: in the layout's `slot` at
+/// the size the window really is, so that it's never scaled. A floating window has no slot, and is wherever it is.
+pub fn pose(actual: wm.layout.Rect, slot: Option<wm.layout.Rect>) -> wm.layout.Rect {
+    let .Some(place) = slot else { return actual }
+    if actual.width > 0 && actual.height > 0 {
+        wm.layout.Rect { width: actual.width, height: actual.height, ..place }
+    } else {
+        place
+    }
+}
+
+/// The visible frame, which excludes the invisible resize border.
+priv fn Window.frame(w: Window) -> Option<wm.win.Bounds> needs { wm.Win } {
+    let edges: [i32; 4] = [0, 0, 0, 0]
+    if wm.Win.dwm_get(w.handle, wm.win.DWMWA_EXTENDED_FRAME_BOUNDS, mut edges, 16) < 0 { return .None }
+    .Some(wm.win.Bounds { left: edges[0], top: edges[1], right: edges[2], bottom: edges[3] })
+}
+
+/// A window's properties, read once so the tiling decision is a pure function.
+pub struct Info {
+    pub title: str = ""
+    pub class: str = ""
+    /// The visible frame, excluding the invisible resize border.
+    pub bounds: wm.layout.Rect = wm.layout.Rect {}
+    pub visible: bool = false
+    pub cloaked: bool = false
+    pub minimized: bool = false
+    pub owned: bool = false
+    pub style: u32 = 0
+    pub ex_style: u32 = 0
+}
+
+/// Why a window is left out of the layout.
+@derive(Copy, Eq, Show)
+pub enum Skip {
+    Hidden
+    Cloaked
+    Minimized
+    Child
+    NoActivate
+    ToolWindow
+    Owned
+    Dialog
+    Uncaptioned
+    Untitled
+    Elevated
+}
+
+/// The reason these properties rule the window out, or `None` if they don't.
+///
+/// Starts from the taskbar's rule: unowned, non-tool windows are apps, and `WS_EX_APPWINDOW` forces a
+/// window to count as one. Requiring a caption then drops shell surfaces such as the Start menu and
+/// the Alt+Tab switcher.
+pub fn Info.skip(i: Info) -> Option<Skip> {
+    let app_window = i.ex_style & wm.win.WS_EX_APPWINDOW != 0
+    if !i.visible { return .Some(.Hidden) }
+    if i.cloaked { return .Some(.Cloaked) }
+    if i.minimized { return .Some(.Minimized) }
+    if i.style & wm.win.WS_CHILD != 0 { return .Some(.Child) }
+    if i.ex_style & wm.win.WS_EX_NOACTIVATE != 0 { return .Some(.NoActivate) }
+    if i.ex_style & wm.win.WS_EX_TOOLWINDOW != 0 && !app_window { return .Some(.ToolWindow) }
+    if i.owned && !app_window { return .Some(.Owned) }
+    if i.ex_style & wm.win.WS_EX_DLGMODALFRAME != 0 { return .Some(.Dialog) }
+    if i.style & wm.win.WS_CAPTION != wm.win.WS_CAPTION { return .Some(.Uncaptioned) }
+    if i.title.is_empty() { return .Some(.Untitled) }
+    .None
+}
+
+/// Whether it looks like a dialog, which opens floating as in niri: it can't be resized, or it uses
+/// the standard dialog class.
+pub fn Info.dialog_like(i: Info) -> bool { i.style & wm.win.WS_THICKFRAME == 0 || i.class == "#32770" }
+
+/// One line for `wm list`.
+pub fn Info.line(i: Info) -> str {
+    let size = "${wm.text.pad_left("${i.bounds.width}", 4)}x${wm.text.pad("${i.bounds.height}", 4)}"
+    let at = "${wm.text.pad_left("${i.bounds.x}", 5)},${wm.text.pad("${i.bounds.y}", 5)}"
+    "$size at $at ${wm.text.pad(i.class, 28)} ${i.title}"
+}

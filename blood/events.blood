@@ -1,0 +1,93 @@
+/// What happens to windows, as Windows reports it.
+namespace wm.events
+
+/// The thread message that carries a window event to the message loop.
+pub const MESSAGE: u32 = wm.win.WM_APP
+
+priv const FOREGROUND: u32 = 0x3
+priv const MOVE_ENDED: u32 = 0xb
+priv const MINIMIZE_STARTED: u32 = 0x16
+priv const MINIMIZE_ENDED: u32 = 0x17
+priv const DESTROYED: u32 = 0x8001
+priv const SHOWN: u32 = 0x8002
+priv const HIDDEN: u32 = 0x8003
+priv const CLOAKED: u32 = 0x8017
+priv const UNCLOAKED: u32 = 0x8018
+
+/// The event ranges to hook. Kept narrow so that noisy events, such as every cursor move, never wake
+/// the process.
+priv const RANGES: [(u32, u32); 5] = [
+    (FOREGROUND, FOREGROUND),
+    (MOVE_ENDED, MOVE_ENDED),
+    (MINIMIZE_STARTED, MINIMIZE_ENDED),
+    (DESTROYED, HIDDEN),
+    (CLOAKED, UNCLOAKED),
+]
+
+/// Something that happened to a window. It may be any window on the desktop, including child
+/// controls, so check it against the layout before acting.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// Shown, uncloaked or restored from minimized.
+    Appeared(wm.window.Window)
+    Hidden(wm.window.Window)
+    MinimizeStarted(wm.window.Window)
+    /// Cloaked by Windows, another app, or us.
+    Cloaked(wm.window.Window)
+    Destroyed(wm.window.Window)
+    Focused(wm.window.Window)
+    /// The user finished dragging or resizing it.
+    Moved(wm.window.Window)
+}
+
+/// Decodes a `MESSAGE` from the calling thread's queue.
+pub fn Event.of(message: wm.win.Message) -> Option<Event> {
+    let window = wm.window.Window { handle: message.lparam.to_u64() }
+    let kind = message.wparam.to_u32()
+    if kind == SHOWN || kind == UNCLOAKED || kind == MINIMIZE_ENDED { return .Some(.Appeared(window)) }
+    if kind == HIDDEN { return .Some(.Hidden(window)) }
+    if kind == MINIMIZE_STARTED { return .Some(.MinimizeStarted(window)) }
+    if kind == CLOAKED { return .Some(.Cloaked(window)) }
+    if kind == DESTROYED { return .Some(.Destroyed(window)) }
+    if kind == FOREGROUND { return .Some(.Focused(window)) }
+    if kind == MOVE_ENDED { return .Some(.Moved(window)) }
+    .None
+}
+
+/// The hooks in place, zero for none. Unhooking on pause means nothing at all runs for events while
+/// tiling is suspended.
+pub struct Hooks { priv handles: [u64; 5] }
+
+pub fn Hooks.listen() -> Hooks needs { wm.Win } {
+    let hooks = Hooks { handles: [0, 0, 0, 0, 0] }
+    hooks.rehook()
+    hooks
+}
+
+pub fn Hooks.rehook(mut h: Hooks) needs { wm.Win } {
+    let skip_own_process: u32 = 2
+    for i in 0..RANGES.len {
+        if h.handles[i] == 0 {
+            h.handles[i] = wm.Win.hook(RANGES[i].0, RANGES[i].1, 0, wm.Win.forward(), 0, 0, skip_own_process)
+        }
+    }
+}
+
+pub fn Hooks.unhook(mut h: Hooks) needs { wm.Win } {
+    for i in 0..RANGES.len {
+        if h.handles[i] != 0 { let _ = wm.Win.unhook(h.handles[i]) }
+        h.handles[i] = 0
+    }
+}
+
+/// Windows calls this on the hooking thread while it waits in `GetMessage`, and posting is what makes
+/// that call return.
+@c_fn("wm_forward")
+pub fn forward(_hook: u64, event: u32, hwnd: u64, object: i32, child: i32, _thread: u32, _time: u32) {
+    // Both zero for the window itself rather than something in it.
+    if object != 0 || child != 0 || hwnd == 0 { return }
+    provide { wm.Win } {
+        // A full queue drops the event; there's nothing better to do with it.
+        let _ = wm.Win.post_thread_message(wm.Win.thread_id(), MESSAGE, event.to_u64(), hwnd.to_i64())
+    }
+}

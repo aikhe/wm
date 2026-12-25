@@ -1,0 +1,15 @@
+namespace wm.overview
+
+test "workspaces are drawn as scaled rows with windows in place" {
+    let screen = wm.layout.Rect { x: 0, y: 0, width: 1200, height: 900 }
+    let map = Map.new(screen, screen, 2, wm.config.Config.parse_with("", "")?.style)
+    let row = wm.layout.Rect { x: 400, y: 139, width: 400, height: 300 }
+    assert Map.row(map, 0) == row
+    assert Map.row(map, 1) == wm.layout.Rect { y: 461, ..row }
+
+    let column = wm.layout.Rect { x: 600, y: 0, width: 600, height: 900 }
+    let card = wm.layout.Rect { x: 600, y: 461, width: 200, height: 300 }
+    assert Map.card(map, 1, column) == card
+    // A column scrolled off the screen sits beside the viewport.
+    assert Map.card(map, 1, wm.layout.Rect { x: -600, ..column }) == wm.layout.Rect { x: 200, ..card }
+}

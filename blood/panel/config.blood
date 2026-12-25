@@ -1,0 +1,333 @@
+/// wm-bar's settings, from bar.toml.
+namespace wm.panel.config
+
+pub const DEFAULT_FONT: str = "Segoe UI"
+
+@derive(Copy, Eq, Show)
+pub enum Module {
+    Workspaces
+    Mode
+    Title
+    Clock
+    Cpu
+    Memory
+}
+
+priv const MODULES: [(str, Module); 6] = [
+    ("workspaces", Module.Workspaces),
+    ("mode", Module.Mode),
+    ("title", Module.Title),
+    ("clock", Module.Clock),
+    ("cpu", Module.Cpu),
+    ("memory", Module.Memory),
+]
+
+/// Sizes are physical pixels.
+@derive(Copy, Eq, Show)
+pub struct Bar {
+    pub height: i32 = 28
+    pub padding: i32 = 8
+    pub gap: i32 = 8
+    pub workspace_width: i32 = 30
+    pub max_workspaces: u32 = 12
+    pub widget_padding: i32 = 6
+    pub icon_gap: i32 = 4
+    pub workspace_inset: i32 = 2
+    pub title_max_width: i32 = 320
+}
+
+@derive(Eq, Show)
+pub struct Theme {
+    pub font: str
+    pub font_size: i32
+    pub font_weight: i32
+    pub icon_font: str
+    pub icon_size: i32
+    pub workspace_font_size: i32
+    priv background: str
+    priv foreground: str
+    priv muted: str
+    priv accent: str
+    priv active_foreground: str
+    /// The accent when not given.
+    priv active_background: Option<str>
+}
+
+priv fn Theme.default() -> Theme {
+    Theme {
+        font: DEFAULT_FONT,
+        font_size: 11,
+        font_weight: 400,
+        icon_font: "Segoe MDL2 Assets",
+        icon_size: 13,
+        workspace_font_size: 11,
+        background: "#111318",
+        foreground: "#DCE0E8",
+        muted: "#818898",
+        accent: "#89B4FA",
+        active_foreground: "#111318",
+        active_background: .None,
+    }
+}
+
+/// Colors are Win32 `COLORREF`s, which hold blue in the high byte.
+@derive(Copy, Eq, Show)
+pub struct Colors {
+    pub background: u32
+    pub foreground: u32
+    pub muted: u32
+    pub active_foreground: u32
+    pub active_background: u32
+}
+
+/// A number that is measured again every so often.
+@derive(Eq, Show)
+pub struct Gauge {
+    pub format: str
+    pub icon: str
+    pub update_interval_ms: u32
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    pub bar: Bar
+    pub left: Vec<Module>
+    pub center: Vec<Module>
+    pub right: Vec<Module>
+    pub theme: Theme
+    pub colors: Colors
+    pub clock_format: str
+    pub cpu: Gauge
+    pub memory: Gauge
+}
+
+pub fn Config.parse(text: str) -> Config fails { wm.Invalid } {
+    let config = Config {
+        bar: Bar {},
+        left: [Module.Workspaces, Module.Mode],
+        center: [Module.Title],
+        right: [Module.Cpu, Module.Memory, Module.Clock],
+        theme: Theme.default(),
+        colors: Colors { background: 0, foreground: 0, muted: 0, active_foreground: 0, active_background: 0 },
+        clock_format: "{weekday}, {day} {month_name} {hour}:{minute}",
+        cpu: Gauge { format: "{percent}%", icon: "\u{e950}", update_interval_ms: 2000 },
+        memory: Gauge { format: "{used_gib}/{total_gib} GiB", icon: "\u{e9d9}", update_interval_ms: 5000 },
+    }
+    for entry in wm.decode.table(wm.decode.document(text)?, "")? {
+        let at = entry.key.clone()
+        match entry.key {
+            "bar" => { config.bar = read_bar(entry.value, at)? }
+            "modules" => read_modules(entry.value, at, mut config)?
+            "theme" => { config.theme = read_theme(entry.value, at)? }
+            "clock" => {
+                for setting in wm.decode.table(entry.value, at)? {
+                    let name = wm.decode.within(at, setting.key)
+                    if setting.key != "format" { fail wm.decode.unknown(name) }
+                    config.clock_format = wm.decode.text(setting.value, name)?
+                }
+            }
+            "cpu" => read_gauge(entry.value, at, mut config.cpu)?
+            "memory" => read_gauge(entry.value, at, mut config.memory)?
+            _ => fail wm.decode.unknown(at)
+        }
+    }
+    // A blank font means the default too.
+    config.theme.font = wm.text.trim(config.theme.font)
+    if config.theme.font.is_empty() { config.theme.font = DEFAULT_FONT }
+    config.check()?
+    config.colors = read_colors(config.theme)?
+    config
+}
+
+pub fn Config.has(c: Config, module: Module) -> bool {
+    c.left.contains(module) || c.center.contains(module) || c.right.contains(module)
+}
+
+priv fn read_bar(value: toml.Value, at: str) -> Bar fails { wm.Invalid } {
+    let bar = Bar {}
+    for entry in wm.decode.table(value, at)? {
+        let name = wm.decode.within(at, entry.key)
+        match entry.key {
+            "height" => { bar.height = wm.decode.int(entry.value, name)? }
+            "padding" => { bar.padding = wm.decode.int(entry.value, name)? }
+            "gap" => { bar.gap = wm.decode.int(entry.value, name)? }
+            "workspace_width" => { bar.workspace_width = wm.decode.int(entry.value, name)? }
+            "max_workspaces" => { bar.max_workspaces = wm.decode.count(entry.value, name)? }
+            "widget_padding" => { bar.widget_padding = wm.decode.int(entry.value, name)? }
+            "icon_gap" => { bar.icon_gap = wm.decode.int(entry.value, name)? }
+            "workspace_inset" => { bar.workspace_inset = wm.decode.int(entry.value, name)? }
+            "title_max_width" => { bar.title_max_width = wm.decode.int(entry.value, name)? }
+            _ => fail wm.decode.unknown(name)
+        }
+    }
+    bar
+}
+
+priv fn read_modules(value: toml.Value, at: str, mut config: Config) fails { wm.Invalid } {
+    for entry in wm.decode.table(value, at)? {
+        let name = wm.decode.within(at, entry.key)
+        let modules: Vec<Module> = []
+        for item in wm.decode.array(entry.value, name)? {
+            let label = "$name[${modules.len()}]"
+            let wanted = wm.decode.text(item, label)?
+            let .Some(index) = MODULES.find_index({ known => known.0 == wanted }) else {
+                fail wm.decode.wrong(label, "workspaces, mode, title, clock, cpu or memory")
+            }
+            modules.push(MODULES[index].1)
+        }
+        match entry.key {
+            "left" => { config.left = modules }
+            "center" => { config.center = modules }
+            "right" => { config.right = modules }
+            _ => fail wm.decode.unknown(name)
+        }
+    }
+}
+
+priv fn read_theme(value: toml.Value, at: str) -> Theme fails { wm.Invalid } {
+    let theme = Theme.default()
+    for entry in wm.decode.table(value, at)? {
+        let name = wm.decode.within(at, entry.key)
+        match entry.key {
+            "font" => { theme.font = wm.decode.text(entry.value, name)? }
+            "font_size" => { theme.font_size = wm.decode.int(entry.value, name)? }
+            "font_weight" => { theme.font_weight = wm.decode.int(entry.value, name)? }
+            "icon_font" => { theme.icon_font = wm.decode.text(entry.value, name)? }
+            "icon_size" => { theme.icon_size = wm.decode.int(entry.value, name)? }
+            "workspace_font_size" => { theme.workspace_font_size = wm.decode.int(entry.value, name)? }
+            "background" => { theme.background = wm.decode.text(entry.value, name)? }
+            "foreground" => { theme.foreground = wm.decode.text(entry.value, name)? }
+            "muted" => { theme.muted = wm.decode.text(entry.value, name)? }
+            "accent" => { theme.accent = wm.decode.text(entry.value, name)? }
+            "active_foreground" => { theme.active_foreground = wm.decode.text(entry.value, name)? }
+            "active_background" => { theme.active_background = .Some(wm.decode.text(entry.value, name)?) }
+            _ => fail wm.decode.unknown(name)
+        }
+    }
+    theme
+}
+
+priv fn read_gauge(value: toml.Value, at: str, mut gauge: Gauge) fails { wm.Invalid } {
+    for entry in wm.decode.table(value, at)? {
+        let name = wm.decode.within(at, entry.key)
+        match entry.key {
+            "format" => { gauge.format = wm.decode.text(entry.value, name)? }
+            "icon" => { gauge.icon = wm.decode.text(entry.value, name)? }
+            "update_interval_ms" => { gauge.update_interval_ms = wm.decode.count(entry.value, name)? }
+            _ => fail wm.decode.unknown(name)
+        }
+    }
+}
+
+priv fn read_colors(theme: Theme) -> Colors fails { wm.Invalid } {
+    let accent = wm.config.color("theme.accent", theme.accent)?
+    Colors {
+        background: wm.config.color("theme.background", theme.background)?,
+        foreground: wm.config.color("theme.foreground", theme.foreground)?,
+        muted: wm.config.color("theme.muted", theme.muted)?,
+        active_foreground: wm.config.color("theme.active_foreground", theme.active_foreground)?,
+        active_background: match theme.active_background {
+            .Some(color) => wm.config.color("theme.active_background", color)?
+            .None => accent
+        },
+    }
+}
+
+priv fn invalid(message: str) -> wm.Invalid { wm.Invalid { message: message.clone() } }
+
+priv fn Config.check(c: Config) fails { wm.Invalid } {
+    let (bar, theme) = (c.bar, c.theme.clone())
+    let ranges: [(str, i32, i32, i32); 12] = [
+        ("bar.height", bar.height, 16, 200),
+        ("bar.padding", bar.padding, 0, 200),
+        ("bar.gap", bar.gap, 0, 200),
+        ("bar.workspace_width", bar.workspace_width, 16, 200),
+        ("theme.font_size", theme.font_size, 6, 96),
+        ("theme.icon_size", theme.icon_size, 6, 96),
+        ("theme.workspace_font_size", theme.workspace_font_size, 6, 96),
+        ("theme.font_weight", theme.font_weight, 100, 900),
+        ("bar.widget_padding", bar.widget_padding, 0, 100),
+        ("bar.icon_gap", bar.icon_gap, 0, 50),
+        ("bar.workspace_inset", bar.workspace_inset, 0, 30),
+        ("bar.title_max_width", bar.title_max_width, 20, 2000),
+    ]
+    for (name, value, min, max) in ranges { wm.config.range(name, value, min, max)? }
+    if bar.max_workspaces < 1 || bar.max_workspaces > 64 { fail invalid("bar.max_workspaces must be between 1 and 64") }
+    for (name, font) in [("theme.font", theme.font), ("theme.icon_font", theme.icon_font)] {
+        if wm.text.trim(font).is_empty() || units(font) > 31 || font.contains("\0") {
+            fail invalid("$name must be a nonempty Windows font name (at most 31 UTF-16 units)")
+        }
+    }
+    for size in [theme.font_size, theme.icon_size, theme.workspace_font_size] {
+        if size > bar.height - 4 { fail invalid("theme font sizes must fit inside bar.height (with 4px padding)") }
+    }
+    if bar.workspace_inset * 2 >= bar.height { fail invalid("bar.workspace_inset must leave visible workspace buttons") }
+    for (name, gauge) in [("cpu", c.cpu.clone()), ("memory", c.memory.clone())] {
+        if gauge.update_interval_ms < 500 || gauge.update_interval_ms > 60000 {
+            fail invalid("$name.update_interval_ms must be between 500 and 60000")
+        }
+        if units(gauge.icon) > 16 || breaks_line(gauge.icon) {
+            fail invalid("$name.icon must be a short, single-line icon (or empty)")
+        }
+    }
+    let seen: Vec<Module> = []
+    for group in [c.left.clone(), c.center.clone(), c.right.clone()] {
+        for module in group {
+            if seen.contains(module) { fail invalid("duplicate module: ${wm.text.unqualified("$module")}") }
+            seen.push(module)
+        }
+    }
+    check_format("clock.format", c.clock_format, ["hour", "minute", "day", "month", "year", "weekday", "month_name"])?
+    check_format("cpu.format", c.cpu.format, ["percent"])?
+    check_format("memory.format", c.memory.format, ["percent", "used_gib", "total_gib"])?
+}
+
+priv fn units(text: str) -> u64 { wm.win.wide(text).len() - 1 }
+
+priv fn breaks_line(text: str) -> bool { text.contains("\0") || text.contains("\n") || text.contains("\r") }
+
+priv fn check_format(name: str, text: str, allowed: Vec<str>) fails { wm.Invalid } {
+    if text.len > 256 || breaks_line(text) { fail invalid("$name must be one line of at most 256 bytes") }
+    let bytes: [u8] = text
+    let open: Option<u64> = .None
+    for i in 0..bytes.len {
+        match open {
+            .None => {
+                if bytes[i] == '}' { fail invalid("unmatched } in $name") }
+                if bytes[i] == '{' { open = .Some(i + 1) }
+            }
+            .Some(start) => {
+                if bytes[i] != '}' { continue }
+                if !allowed.contains("${text[start..i]}") { fail invalid("$name accepts these placeholders: ${std.text.join(allowed, ", ")}") }
+                open = .None
+            }
+        }
+    }
+    if open.is_some() { fail invalid("unmatched { in $name") }
+}
+
+priv const DAYS: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// The time as `format` has it. Names are English whatever Windows' language is.
+pub fn clock_text(format: str, time: wm.win.LocalTime) -> str {
+    let text = format.clone()
+    for (placeholder, value) in [
+        ("{hour}", time.hour),
+        ("{minute}", time.minute),
+        ("{day}", time.day),
+        ("{month}", time.month),
+        ("{year}", time.year),
+    ] {
+        text = text.replace(placeholder, if value < 10 { "0$value" } else { "$value" })
+    }
+    let day = time.weekday.to_u64()
+    let month = time.month.to_u64()
+    text.replace("{weekday}", if day < 7 { DAYS[day].clone() } else { "?" })
+        .replace("{month_name}", if month >= 1 && month <= 12 { MONTHS[month - 1].clone() } else { "?" })
+}
+
+pub fn default_path() -> str needs { std.sys.Env } fails { wm.Invalid } {
+    let .Some(path) = wm.files.data_path("bar.toml") else { fail invalid("APPDATA is unset; provide --config PATH") }
+    path
+}
