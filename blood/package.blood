@@ -2,6 +2,7 @@
 Package {
     name: "wm"
     toolchain: "0.0.23"
+    entry: "wm.main"
     caps: [.Env, .Fs, .Stdio, .Clock, .Scheduler]
     deps: [Dep { name: "toml", source: .Blood }]
     ffi: Ffi {

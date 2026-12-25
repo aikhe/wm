@@ -1,0 +1,270 @@
+namespace wm
+
+priv const HELP: str = "wm [--config PATH]      Tile; config is created if missing and reloads on save.
+wm list                 Inspect windows without rearranging them.
+wm status               Read live state from the running WM.
+wm doctor [--config P]  Check config, recovery markers, and recent anomalies.
+wm do ACTION            Post an allowed action to the running WM.
+wm config init          Create the commented defaults without overwriting a file.
+wm config check         Validate the file and monitor geometry without tiling.
+wm config path          Print its absolute path.
+wm config defaults      Print all commented defaults.
+All config and doctor commands accept --config PATH."
+
+/// With no arguments, tiles the desktop. `wm list` prints what it would tile and what it would skip,
+/// without touching anything.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Threads } {
+    provide { wm.Win, std.Unsafe } {
+        try {
+            let .Some(path) = execute()? else { return 0 }
+            provide { wm.cloak.Shell, std.os.Libc } {
+            let start = wm.run.prepare(path)?
+            let launcher = wm.background.Launcher.new()?
+            defer wm.background.Launcher.finish(move launcher)
+            let writer = wm.background.Writer.new()?
+            defer wm.background.Writer.finish(move writer)
+            let watcher = wm.watcher.Watcher.new(path, start.texts)?
+            defer wm.watcher.Watcher.close(move watcher)
+            let desk = std.sync.Mutex.new(wm.platform.Desk.new(start.config)?)
+            defer close_desk(move desk)
+            wm.out.line("Config: $path (reloads on save)")
+            wm.out.line("Tiling. Hotkeys and all defaults are documented in that file. Ctrl+C quits and restores.")
+            provide { wm.platform.Platform.Live(desk, writer, launcher) } {
+                let manager = wm.manager.Manager.new(start.config.clone(), start.viewport, wm.setups.path(path))
+                defer manager.close()
+                desk.with { mut d => d.bar.announce() }
+                wm.run.tile(mut manager, desk, watcher)?
+            }
+            }
+            0
+        } catch {
+            wm.Invalid { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            }
+        }
+    }
+}
+
+priv fn close_desk(move desk: std.sync.Mutex<wm.platform.Desk>) needs { wm.Win, wm.cloak.Shell, std.Unsafe } {
+    let d = std.sync.Mutex.into_inner(move desk)
+    d.close()
+}
+
+/// Runs a command, or returns the config to tile with.
+priv fn execute() -> Option<str> needs { wm.Win, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { wm.Invalid } {
+    let args: Vec<str> = []
+    let chosen: Option<str> = .None
+    let next: u64 = 0
+    while std.sys.Env.arg(next) is .Some(arg) {
+        next += 1
+        if arg != "--config" {
+            args.push(arg)
+            continue
+        }
+        let given = std.sys.Env.arg(next)
+        if chosen.is_some() || given.is_none() { fail wm.Invalid { message: "use --config PATH once" } }
+        chosen = given
+        next += 1
+    }
+    if args.contains("--help") || args.contains("-h") {
+        wm.out.line(HELP)
+        return .None
+    }
+    let command = if args.is_empty() { "" } else { args[0].clone() }
+    if command == "config" {
+        config(args, chosen)?
+        return .None
+    }
+    if command == "do" {
+        if args.len() != 2 || chosen.is_some() { fail wm.Invalid { message: "use wm do ACTION" } }
+        act(args[1])?
+        return .None
+    }
+    if args.len() == 1 && command == "status" {
+        if chosen.is_some() { fail wm.Invalid { message: "use wm status without --config" } }
+        status()?
+        return .None
+    }
+    // Without this, coordinates are scaled on monitors that aren't at 100%.
+    check_pixels_are_real()?
+    if args.is_empty() { return .Some(config_path(chosen)?) }
+    if args.len() == 1 && command == "doctor" {
+        doctor(config_path(chosen)?)
+    } else if args.len() == 1 && command == "list" {
+        list()
+    } else {
+        fail wm.Invalid { message: "use wm --help for commands" }
+    }
+    .None
+}
+
+/// Blood marks its programs as aware of each monitor's scaling, but a shell can override that.
+priv fn check_pixels_are_real() needs { wm.Win } fails { wm.Invalid } {
+    let per_monitor_v2: i64 = -4
+    if wm.Win.same_awareness(wm.Win.dpi_awareness(), per_monitor_v2) == 0 {
+        fail wm.Invalid { message: "Windows is scaling wm's coordinates; start it from PowerShell, not a shell that sets __COMPAT_LAYER" }
+    }
+}
+
+/// The config named on the command line or else the usual one, as an absolute path.
+priv fn config_path(chosen: Option<str>) -> str needs { wm.Win, std.sys.Env } fails { wm.Invalid } {
+    let path = if chosen is .Some(given) { given.clone() } else { wm.config.default_path()? }
+    let room: u32 = 4096
+    let buffer: Vec<u16> = Vec.filled(room.to_u64(), 0)
+    let length = wm.Win.full_path(wm.win.wide(path), room, mut buffer, .None)
+    if length == 0 || length >= room { fail wm.Invalid { message: "not a usable path: $path" } }
+    wm.win.narrow(buffer, length.to_u64())
+}
+
+priv fn config(args: Vec<str>, chosen: Option<str>) needs { wm.Win, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { wm.Invalid } {
+    let command = if args.len() == 2 { args[1].clone() } else { "" }
+    if command == "defaults" {
+        std.sys.Stdio.write_out(wm.config.DEFAULT_CONFIG) catch { std.sys.IoError { .. } => {} }
+        return
+    }
+    let path = config_path(chosen)?
+    if command == "path" {
+        wm.out.line(path)
+    } else if command == "init" {
+        wm.out.line(if wm.config.init(path)? { "Created $path" } else { "Already exists: $path" })
+    } else if command == "check" {
+        let parsed = parse(path)?
+        check_pixels_are_real()?
+        let _ = parsed.viewport(wm.platform.work_area()?)?
+        wm.out.line("Valid: $path (${parsed.bindings.len()} hotkeys; availability checked when applied)")
+    } else {
+        fail wm.Invalid { message: "use wm config init|check|path|defaults [--config PATH]" }
+    }
+}
+
+priv fn parse(path: str) -> wm.config.Config needs { std.sys.Fs } fails { wm.Invalid } {
+    let texts = wm.config.read_all(path)?
+    wm.config.Config.parse_with(texts.config, texts.setups) catch {
+        wm.Invalid { message } => fail wm.Invalid { message: "$path: $message" }
+    }
+}
+
+priv fn act(name: str) needs { wm.Win } fails { wm.Invalid } {
+    let .Some(index) = wm.bindings.action_index(name) else {
+        let names = ""
+        for (known, _, _) in wm.bindings.DEFAULTS { names = if names.is_empty() { known.clone() } else { "$names, $known" } }
+        fail wm.Invalid { message: "unknown action `$name`; valid actions: $names" }
+    }
+    let .Some(host) = wm.bar.find_host() else { fail wm.Invalid { message: "wm is not running" } }
+    if !wm.bar.post_agent(host, index) {
+        fail wm.Invalid { message: "could not post action to wm: ${wm.win.last_reason()}" }
+    }
+}
+
+priv fn list() needs { wm.Win, std.sys.Stdio } {
+    for window in wm.window.visible() {
+        let info = window.info()
+        let what = "${wm.text.pad(window.exe() ?? "?", 22)} ${info.line()}"
+        match window.skip(info) {
+            .None => wm.out.line(if info.dialog_like() { "float $what" } else { "tile  $what" })
+            .Some(reason) => wm.out.line("skip  $what  [${wm.text.unqualified("$reason")}]")
+        }
+    }
+}
+
+priv fn phase(state: wm.bar.Snapshot) -> str { if state.paused { "paused" } else if state.overview { "overview" } else { "tiling" } }
+
+priv fn status() needs { wm.Win, std.Unsafe, std.sys.Stdio, std.sys.Clock } fails { wm.Invalid } {
+    let .Some(peek) = wm.bar.peek() else { fail wm.Invalid { message: "wm is not running" } }
+    let state = peek.reading.state
+    wm.out.line("state       ${phase(state)} (rev ${peek.reading.revision}, up ${uptime(peek.diagnostics.started_unix_ms)})")
+    wm.out.line("workspace   ${state.active + 1}/${state.workspaces}")
+    let shown = if state.scratchpad == 0 { "" } else if state.scratchpad_shown { " (shown)" } else { " (hidden)" }
+    wm.out.line("windows     tiled ${state.tiled}  floating ${state.floating}  scratchpad ${state.scratchpad}$shown")
+    if state.focused == 0 {
+        wm.out.line("focused     none")
+        return
+    }
+    let mode = match state.mode {
+        1 => "tiled"
+        2 => "floating"
+        3 => "sticky"
+        4 => "on top"
+        5 => "scratchpad"
+        _ => "empty"
+    }
+    let exe = wm.window.Window { handle: state.focused }.exe() ?? "?"
+    wm.out.line("focused     ${wm.text.pad(mode, 10)} $exe  (${hex(state.focused)})")
+}
+
+priv fn doctor(path: str) needs { wm.Win, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    wm.out.line("config      $path")
+    let verdict = try {
+        let texts = wm.config.read_all(path)?
+        let parsed = wm.config.Config.parse_with(texts.config, texts.setups)?
+        let view = parsed.viewport(wm.platform.work_area()?)?
+        "ok (${parsed.bindings.len()} hotkeys, viewport ${view.width}x${view.height} at ${view.x},${view.y})"
+    } catch { wm.Invalid { message } => "ERROR: $message" }
+    wm.out.line("            $verdict")
+
+    let cloaked: u64 = 0
+    let parked: u64 = 0
+    for window in wm.window.visible() {
+        if wm.cloak.is_cloaked(window) { cloaked += 1 }
+        if wm.cloak.is_parked(window) { parked += 1 }
+    }
+    if wm.session.default_path() is .Some(session) {
+        wm.out.line("session     $session (${wm.session.load_from(session).entries.len()} saved entries)")
+    }
+
+    let .Some(peek) = wm.bar.peek() else {
+        wm.out.line("runtime     not running")
+        wm.out.line(if cloaked > 0 || parked > 0 {
+            "recovery    WARNING: $cloaked wm.cloaked and $parked wm.parked window(s) left from an earlier run (start wm to recover)"
+        } else {
+            "recovery    clean (0 leftover wm.cloaked / wm.parked windows)"
+        })
+        return
+    }
+    let diagnostics = peek.diagnostics
+    let up = uptime(diagnostics.started_unix_ms)
+    wm.out.line("runtime     ${phase(peek.reading.state)} (rev ${peek.reading.revision}, up $up, cloaked=$cloaked, parked=$parked)")
+    wm.out.line("anomalies   ${diagnostics.total} total")
+    for number in 0..wm.bar.DIAG_KINDS {
+        let count = diagnostics.counts[number]
+        if count > 0 && wm.bar.Diag.of(number) is .Some(kind) { wm.out.line("            ${wm.text.pad(kind.label(), 20)} $count") }
+    }
+    let recent = diagnostics.recent.clone()
+    if recent.is_empty() { return }
+    wm.out.line("recent      (last ${recent.len()} events, titles omitted)")
+    recent.reverse()
+    recent.truncate(10)
+    for event in recent {
+        let tenths = (event.elapsed_ms + 50) / 100
+        let after = wm.text.pad_left("${tenths / 10}.${tenths % 10}", 6)
+        let kind = wm.text.pad(event.kind.label(), 18)
+        wm.out.line("            #${wm.text.pad("${event.sequence}", 4)} +${after}s  $kind hwnd=${hex(event.window)} code=${event.code}")
+    }
+}
+
+priv fn hex(number: u64) -> str {
+    let digits: Vec<u8> = []
+    let rest = number
+    loop {
+        digits.push(std.enc.hex_digit_lower(rest & 15))
+        rest = rest >> 4
+        if rest == 0 { break }
+    }
+    digits.push('x')
+    digits.push('0')
+    digits.reverse()
+    str.from_utf8(digits) ?? ""
+}
+
+/// How long ago that was.
+priv fn uptime(started_unix_ms: u64) -> str needs { std.sys.Clock } {
+    let now = wm.bar.unix_ms()
+    let seconds = if now > started_unix_ms { (now - started_unix_ms) / 1000 } else { 0 }
+    let hours = seconds / 3600
+    let minutes = seconds % 3600 / 60
+    let rest = seconds % 60
+    if hours > 0 { "${hours}h${two(minutes)}m${two(rest)}s" } else if minutes > 0 { "${minutes}m${two(rest)}s" } else { "${rest}s" }
+}
+
+priv fn two(number: u64) -> str { if number < 10 { "0$number" } else { "$number" } }

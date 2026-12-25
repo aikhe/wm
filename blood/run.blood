@@ -1,0 +1,226 @@
+/// The message loop. One thread sleeps in `GetMessageW`, and a hotkey calls straight into the manager.
+namespace wm.run
+
+/// What tiling starts from.
+pub struct Start {
+    pub path: str
+    pub texts: wm.config.Texts
+    pub config: wm.config.Config
+    pub viewport: wm.layout.Rect
+}
+
+/// Reads and checks everything that can be, before anything is touched.
+pub fn prepare(path: str) -> Start needs { wm.Win, std.sys.Fs } fails { wm.Invalid } {
+    let _ = wm.config.init(path)?
+    let texts = wm.config.read_all(path)?
+    let config = wm.config.Config.parse_with(texts.config, texts.setups) catch {
+        wm.Invalid { message } => fail wm.Invalid { message: "$path: $message" }
+    }
+    let viewport = config.viewport(wm.platform.work_area()?)?
+    if wm.Win.on_console(.Some(wm.Win.stop()), 1) == 0 { fail wm.Invalid { message: wm.win.last_reason() } }
+    // Makes the queue before the config watcher can post its first update.
+    let _ = wm.Win.peek_message(mut wm.win.Message {}, 0, 0, 0, 0)
+    Start { path: path.clone(), texts, config, viewport }
+}
+
+/// Runs on a thread Windows creates for Ctrl+C or a closing console.
+@c_fn("wm_stop")
+pub fn stop(_control: u32) -> i32 {
+    provide { wm.Win, std.sys.Clock.Live } {
+        if wm.bar.find_host() is .Some(host) {
+            let process: u32 = 0
+            let thread = wm.Win.owner_of(host.handle, mut process)
+            if process == wm.Win.process_id() { let _ = wm.Win.post_thread_message(thread, wm.win.WM_QUIT, 0, 0) }
+        }
+        // Returning lets Windows kill the process, so give the loop time to restore the windows and exit by
+        // itself first.
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 })
+    }
+    0
+}
+
+/// Tiles the desktop until something quits.
+pub fn tile(mut m: wm.manager.Manager, desk: view std.sync.Mutex<wm.platform.Desk>, watcher: view wm.watcher.Watcher)
+    needs { wm.Platform, wm.Win, std.Unsafe, std.sys.Clock, std.sys.Stdio }
+    fails { wm.Invalid }
+{
+    let remove: u32 = 1
+    let message = wm.win.Message {}
+    let clock = wm.frame_clock.FrameClock.new()
+    loop {
+        if !desk.with({ mut d => d.stage.animating() || d.overview.animating() }) {
+            clock.rest()
+            let got = wm.Win.get_message(mut message, 0, 0, 0)
+            if got < 0 { fail wm.Invalid { message: wm.win.last_reason() } }
+            if got == 0 || dispatch(mut m, desk, watcher, message) { return }
+            continue
+        }
+        // While something moves, one frame is made for each one the compositor presents. Input is taken between
+        // frames and bends the motion from where it is, so nothing queues behind an animation.
+        let seconds = clock.wait()
+        desk.with { mut d => d.stage.composed() }
+        while wm.Win.peek_message(mut message, 0, 0, 0, remove) != 0 {
+            if message.message == wm.win.WM_QUIT || dispatch(mut m, desk, watcher, message) { return }
+        }
+        tick(mut m, desk, seconds)
+    }
+}
+
+/// What a message is for.
+@derive(Copy)
+priv enum Part {
+    Bar
+    Stage
+    Touchpad
+    Overview
+    Other
+}
+
+/// Acts on one message from the queue. Returns `true` when the manager should exit.
+priv fn dispatch(
+    mut m: wm.manager.Manager,
+    desk: view std.sync.Mutex<wm.platform.Desk>,
+    watcher: view wm.watcher.Watcher,
+    message: wm.win.Message,
+) -> bool needs { wm.Platform, wm.Win, std.Unsafe, std.sys.Clock, std.sys.Stdio } {
+    let part = desk.with { mut d =>
+        if message.hwnd == d.bar.window.handle {
+            Part.Bar
+        } else if d.stage.owns(message) {
+            Part.Stage
+        } else if d.touchpad.owns(message) {
+            Part.Touchpad
+        } else if d.overview.owns(message) {
+            Part.Overview
+        } else {
+            Part.Other
+        }
+    }
+    match part {
+        .Bar => {
+            let command = desk.with { mut d => d.bar.handle(message) }
+            return match command {
+                .Some(.Workspace(index)) => m.perform(.Workspace(index))
+                .Some(.Overview) => m.perform(.Overview)
+                .Some(.Agent(index)) => agent(mut m, watcher, index)
+                .None => false
+            }
+        }
+        // They take no input, and a paint request left unanswered would be asked again forever.
+        .Stage => {
+            let _ = wm.Win.dispatch_message(message)
+            return false
+        }
+        .Touchpad => {
+            let viewport = m.layout.viewport()
+            let event = desk.with { mut d => d.touchpad.handle(message, viewport) }
+            if event is .Some(swipe) { m.swipe(swipe) }
+            return false
+        }
+        .Overview | .Other => {}
+    }
+    if message.message == wm.watcher.MESSAGE {
+        if watcher.take() is .Some(update) { m.reload(update) }
+        return false
+    }
+    let action: Option<wm.bindings.Action> = .None
+    if message.message == wm.win.WM_HOTKEY {
+        action = desk.with { mut d => d.hotkeys.action(message.wparam.to_i32()) }
+    } else if message.message == wm.events.MESSAGE {
+        if wm.events.Event.of(message) is .Some(event) { m.handle(event) }
+    } else if part is .Overview {
+        if message.message == wm.win.WM_KEYDOWN {
+            let bindings = desk.with { mut d => d.hotkeys.bindings.clone() }
+            action = overview_action((message.wparam & 0xffff).to_u32(), held_modifiers(), bindings, m.config.overview)
+        } else if message.message == wm.win.WM_LBUTTONDOWN {
+            m.click(signed_word(message.lparam), signed_word(message.lparam >> 16))
+        } else if message.message == wm.win.WM_PAINT {
+            desk.with { mut d => d.overview.paint() }
+        }
+    }
+    match action {
+        .Some(.Reload) => {
+            watcher.reload()
+            false
+        }
+        .Some(chosen) => m.perform(chosen)
+        .None => false
+    }
+}
+
+/// Something `wm do` asks for, which `[agent] allow` has to permit.
+priv fn agent(mut m: wm.manager.Manager, watcher: view wm.watcher.Watcher, index: u64) -> bool needs { wm.Platform, wm.Win, std.sys.Stdio } {
+    if index >= wm.bindings.DEFAULTS.len { return false }
+    let (name, _, action) = wm.bindings.DEFAULTS[index]
+    if !m.config.agent_allow.contains(action) {
+        wm.Platform.record(.AgentRefused, 0, index.to_u32())
+        m.log_always("Agent refused $name")
+        return false
+    }
+    if action is .Reload {
+        watcher.reload()
+        return false
+    }
+    m.perform(action)
+}
+
+/// The low word of a message's parameter, which holds a signed coordinate.
+priv fn signed_word(parameter: i64) -> i32 {
+    let word = parameter & 0xffff
+    (if word >= 0x8000 { word - 0x10000 } else { word }).to_i32()
+}
+
+/// The modifiers held down, as hotkeys have them.
+priv fn held_modifiers() -> u32 needs { wm.Win } {
+    let held: u32 = 0
+    let modifiers: [(i32, u32); 5] = [(0x10, 4), (0x11, 2), (0x12, 1), (0x5b, 8), (0x5c, 8)]
+    for (key, modifier) in modifiers { if wm.Win.key_state(key) < 0 { held = held | modifier } }
+    held
+}
+
+/// The action for a key pressed in the overview. Every hotkey works there without Alt, the arrow keys stand
+/// in for H/J/K/L, and Enter or Escape closes it. Quitting still takes the whole hotkey.
+fn overview_action(key: u32, held: u32, bindings: Vec<wm.bindings.Binding>, options: wm.config.Overview) -> Option<wm.bindings.Action> {
+    if options.enter_escape_close && held == 0 && (key == 13 || key == 27) { return .Some(.Overview) }
+    if options.arrow_keys && (held == 0 || held == 4) {
+        let direction: Option<wm.layout.Direction> = match key {
+            0x25 => .Some(.Left)
+            0x26 => .Some(.Up)
+            0x27 => .Some(.Right)
+            0x28 => .Some(.Down)
+            _ => .None
+        }
+        if direction is .Some(to) { return .Some(if held == 4 { .Move(to) } else { .Focus(to) }) }
+    }
+    if !options.bare_hotkeys { return .None }
+    for binding in bindings {
+        // Without the Alt they all have.
+        let modifiers = binding.chord.modifiers & 14
+        if binding.chord.key == key && modifiers == held && !(binding.action is .Quit) { return .Some(binding.action) }
+    }
+    .None
+}
+
+/// Makes the next frame, `seconds` on from the last.
+priv fn tick(mut m: wm.manager.Manager, desk: view std.sync.Mutex<wm.platform.Desk>, seconds: f64) needs { wm.Platform, wm.Win } {
+    let covered = desk.with { mut d =>
+        d.overview.tick(seconds)
+        d.stage.take_cover()
+    }
+    if covered {
+        m.apply()
+        if m.deferred { m.focus_layout() }
+    }
+    // The window with the keyboard comes back from off stage in its app's own time, and the pictures stay up
+    // until it has.
+    let landed = true
+    if desk.with({ mut d => d.stage.awaits_landing() }) && m.layout.focused() is .Some(window) {
+        landed = !wm.manager.is_off_stage(window.bounds(), m.layout.viewport())
+    }
+    if !desk.with({ mut d => d.stage.step(seconds, landed) }) { return }
+    m.apply()
+    // If Windows refused the focused window the keyboard while it was off stage and left it with another of
+    // ours, ask again.
+    let stray = if wm.Platform.foreground() is .Some(window) { m.layout.contains(window) && window != m.focus_target() } else { false }
+    if stray || m.deferred { m.focus_layout() }
+}
