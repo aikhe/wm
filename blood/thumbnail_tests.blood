@@ -1,0 +1,27 @@
+namespace wm.thumbnail
+
+priv fn at(x: i32, y: i32, width: i32, height: i32) -> wm.layout.Rect { wm.layout.Rect { x, y, width, height } }
+
+test "the frame crop keeps its origin when the source moves or resizes" {
+    let outer = at(93, 100, 514, 407)
+    let frame = at(100, 100, 500, 400)
+    let insets = Insets.capture(wm.win.Point { x: 514, y: 407 }, outer, frame)
+    assert Insets.source(insets, wm.win.Point { x: 514, y: 407 }) == at(7, 0, 500, 400)
+    assert Insets.source(insets, wm.win.Point { x: 614, y: 407 }) == at(7, 0, 600, 400)
+    // A picture already trimmed to the visible frame must not be cropped twice.
+    assert Insets.capture(wm.win.Point { x: 500, y: 400 }, outer, frame) == Insets {}
+}
+
+test "mapping the whole source keeps border offsets and a part-hidden window's scale" {
+    let clip = at(0, 0, 100, 200)
+    let source = at(8, 0, 1000, 2000)
+    let size = wm.win.Point { x: 1016, y: 2008 }
+    let Some(dest) = destination(at(-50, 0, 100, 200), clip, source, size) else { assert false; return }
+    assert dest.x == -51
+    assert dest.width == 102
+    assert destination(at(100, 0, 100, 200), clip, source, size) == .None
+    assert destination(at(0, 0, 0, 200), clip, source, size) == .None
+    let visible = at(0, 0, 506, 353)
+    let whole = destination(visible, visible, at(7, 0, 506, 353), wm.win.Point { x: 520, y: 360 })
+    assert whole == .Some(at(-7, 0, 520, 360))
+}

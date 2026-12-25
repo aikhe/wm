@@ -1,0 +1,102 @@
+/// Live pictures of windows, drawn by the compositor, aligned on each window's visible frame.
+namespace wm.thumbnail
+
+/// One window's picture on another window. `close` it when it's no longer wanted.
+@derive(Copy)
+pub struct Thumbnail {
+    pub window: wm.window.Window
+    priv handle: i64
+    /// Taken once, before the manager moves the window. Windows updates a window's place and its
+    /// picture's size at different times, so mixing them on every frame makes the picture jump around.
+    priv insets: Insets
+}
+
+/// The invisible border round a window's visible frame.
+@derive(Copy, Eq, Show)
+priv struct Insets {
+    left: i32 = 0
+    top: i32 = 0
+    right: i32 = 0
+    bottom: i32 = 0
+}
+
+fn Insets.capture(size: wm.win.Point, outer: wm.layout.Rect, frame: wm.layout.Rect) -> Insets {
+    let horizontal = size.x - frame.width
+    let vertical = size.y - frame.height
+    // Some pictures already hold only the visible frame.
+    if horizontal == 0 && vertical == 0 { return Insets {} }
+    if horizontal < 0 || horizontal > 64 || vertical < 0 || vertical > 64 { return Insets {} }
+    let left = frame.x - outer.x
+    let top = frame.y - outer.y
+    if left < 0 || left > horizontal { left = horizontal / 2 }
+    if top < 0 || top > vertical { top = 0 }
+    Insets { left, top, right: horizontal - left, bottom: vertical - top }
+}
+
+fn Insets.source(i: Insets, size: wm.win.Point) -> wm.layout.Rect {
+    wm.layout.Rect {
+        x: i.left,
+        y: i.top,
+        width: std.num.max(size.x - i.left - i.right, 0),
+        height: std.num.max(size.y - i.top - i.bottom, 0),
+    }
+}
+
+/// A picture of `window` on `surface`, not shown until it's drawn. `None` when Windows gives none.
+pub fn Thumbnail.new(surface: wm.window.Window, window: wm.window.Window) -> Option<Thumbnail> needs { wm.Win } {
+    let handle: i64 = 0
+    if wm.Win.register_thumbnail(surface.handle, window.handle, mut handle) < 0 { return .None }
+    let size = wm.win.Point {}
+    if wm.Win.thumbnail_size(handle, mut size) < 0 {
+        let _ = wm.Win.unregister_thumbnail(handle)
+        return .None
+    }
+    let outer = wm.win.Bounds {}
+    let measured = wm.Win.outer_bounds(window.handle, mut outer) != 0
+    let insets = if measured { Insets.capture(size, outer.rect(), window.bounds()) } else { Insets {} }
+    .Some(Thumbnail { window, handle, insets })
+}
+
+/// Shows the window's visible frame over `rect`, in the coordinates of the window the picture was
+/// made for, or hides it when none of `rect` is inside `clip`. A `rect` the size of the frame is
+/// drawn unscaled. Fails only once the window is gone, and an event says so.
+pub fn Thumbnail.draw(t: Thumbnail, rect: wm.layout.Rect, clip: wm.layout.Rect) needs { wm.Win } {
+    let size = wm.win.Point {}
+    if wm.Win.thumbnail_size(t.handle, mut size) < 0 { return }
+    let place = destination(rect, clip, t.insets.source(size), size)
+    let has_destination: u32 = 1
+    let has_visible: u32 = 8
+    let has_client_only: u32 = 16
+    let shown: u32 = 256
+    let flags = has_visible | has_client_only
+    let picture = if place is .Some(at) {
+        wm.win.Picture { flags: flags | has_destination, destination: wm.win.Bounds.of(at), visible: shown }
+    } else {
+        wm.win.Picture { flags, destination: wm.win.Bounds {}, visible: 0 }
+    }
+    let _ = wm.Win.update_thumbnail(t.handle, picture)
+}
+
+pub fn Thumbnail.close(t: Thumbnail) needs { wm.Win } { let _ = wm.Win.unregister_thumbnail(t.handle) }
+
+priv fn destination(rect: wm.layout.Rect, clip: wm.layout.Rect, source: wm.layout.Rect, size: wm.win.Point) -> Option<wm.layout.Rect> {
+    if rect.width <= 0 || rect.height <= 0 || source.width <= 0 || source.height <= 0 { return .None }
+    let left = std.num.max(rect.x, clip.x)
+    let top = std.num.max(rect.y, clip.y)
+    let right = std.num.min(rect.x + rect.width, clip.x + clip.width)
+    let bottom = std.num.min(rect.y + rect.height, clip.y + clip.height)
+    if right <= left || bottom <= top { return .None }
+    // Maps the whole picture, with the invisible border falling outside `rect`, and leaves the
+    // clipping to the window it's drawn on. Cropping it here as well can make Windows scale it a
+    // second time, leaving a visible strip beside the picture.
+    .Some(wm.layout.Rect {
+        x: rect.x - scaled(source.x, rect.width, source.width),
+        y: rect.y - scaled(source.y, rect.height, source.height),
+        width: scaled(size.x, rect.width, source.width),
+        height: scaled(size.y, rect.height, source.height),
+    })
+}
+
+priv fn scaled(value: i32, to: i32, from: i32) -> i32 {
+    std.f64.round(value.to_f64() * to.to_f64() / from.to_f64()).to_i32()
+}

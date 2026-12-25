@@ -1,0 +1,309 @@
+/// A zoomed-out view of every workspace, stacked top to bottom, with a live picture of each window where
+/// it sits in its strip.
+///
+/// The view's own window is only the backdrop: the rows and their numbers. The pictures are the stage's,
+/// which sits above it, and so is the highlight round the focused one, which has to move with its picture
+/// and show above the ones beside it. Opening is the desktop's windows shrinking into their rows while the
+/// backdrop fades in behind them, and closing is the reverse. Because hidden windows are cloaked rather
+/// than minimized their pictures stay live, and showing the view never waits on another app.
+///
+/// It keeps nothing of its own beyond what it last drew. The highlighted window is the layout's focused
+/// one, so every hotkey works on the view as it does on the desktop.
+namespace wm.overview
+
+/// Fits every workspace on the screen as a row: a scaled-down copy of the viewport, centred, with the
+/// rows stacked from the top.
+@derive(Copy)
+priv struct Map {
+    viewport: wm.layout.Rect
+    /// Where the top workspace's viewport is drawn.
+    first: wm.layout.Rect
+    /// The distance from the top of one row to the top of the next.
+    pitch: i32
+}
+
+fn Map.new(screen: wm.layout.Rect, viewport: wm.layout.Rect, count: u64, style: wm.config.OverviewStyle) -> Map {
+    let rows = std.num.max(count, 1).to_i32()
+    let margin = share(screen.height, style.margin)
+    // Keep dense overviews usable rather than producing negative rectangles.
+    let gap = std.num.min(share(screen.height, style.row_gap), (screen.height - 2 * margin) / rows / 2)
+    let available = screen.height - 2 * margin - gap * (rows - 1)
+    // A third of the screen at most, however few rows there are, so the columns to either side of the
+    // viewport have room to show.
+    let height = std.num.max(std.num.min(available / rows, share(screen.height, style.max_row_height)), 1)
+    let width = viewport.width * height / viewport.height
+    let used = height * rows + gap * (rows - 1)
+    Map {
+        viewport,
+        first: wm.layout.Rect {
+            x: screen.x + (screen.width - width) / 2,
+            y: screen.y + (screen.height - used) / 2,
+            width,
+            height,
+        },
+        pitch: height + gap,
+    }
+}
+
+priv fn share(length: i32, of: wm.layout.Fraction) -> i32 {
+    (length.to_i64() * of.numerator.to_i64() / of.denominator.to_i64()).to_i32()
+}
+
+/// Where the workspace's viewport is drawn.
+fn Map.row(m: Map, workspace: u64) -> wm.layout.Rect {
+    wm.layout.Rect { y: m.first.y + m.pitch * workspace.to_i32(), ..m.first }
+}
+
+/// Where a window at `rect` on the real screen is drawn in the workspace's row.
+fn Map.card(m: Map, workspace: u64, rect: wm.layout.Rect) -> wm.layout.Rect {
+    let row = m.row(workspace)
+    wm.layout.Rect {
+        x: row.x + m.scaled(rect.x - m.viewport.x),
+        y: row.y + m.scaled(rect.y - m.viewport.y),
+        width: m.scaled(rect.width),
+        height: m.scaled(rect.height),
+    }
+}
+
+priv fn Map.scaled(m: Map, length: i32) -> i32 { length * m.first.height / m.viewport.height }
+
+/// Where a window's picture comes to rest.
+@derive(Copy, Eq)
+priv struct Card {
+    window: wm.window.Window
+    rect: wm.layout.Rect
+}
+
+/// What the view last drew, which clicks are matched against.
+@derive(Eq)
+priv struct Scene {
+    /// Each workspace's viewport, from the top.
+    rows: Vec<wm.layout.Rect> = []
+    active: u64 = 0
+    /// Bottom-most first.
+    cards: Vec<Card> = []
+    /// The cards of windows that Windows gave no picture of.
+    blank: Vec<wm.layout.Rect> = []
+}
+
+/// What a click in the view landed on.
+@derive(Copy, Eq, Show)
+pub enum Target {
+    Window(wm.window.Window)
+    Workspace(u64)
+}
+
+pub struct Overview {
+    priv window: wm.window.Window
+    priv screen: wm.layout.Rect
+    priv shown: bool
+    /// Opened, but not yet on screen with the keyboard: `show` does that.
+    priv opening: bool
+    priv scene: Scene
+    priv style: wm.config.OverviewStyle
+    priv animations: wm.animation.Animations
+    /// How opaque the backdrop is, from 0 to 255. It hides once faded out.
+    priv fade: wm.animation.Spring
+}
+
+/// Creates the view's window, which stays hidden until `open`.
+pub fn Overview.new(style: wm.config.OverviewStyle, animations: wm.animation.Animations) -> Overview needs { wm.Win } fails { wm.Invalid } {
+    let screen = wm.layout.Rect { x: 0, y: 0, width: wm.Win.metric(0), height: wm.Win.metric(1) }
+    let arrow: u64 = 32512
+    let black_brush: i32 = 4
+    wm.win.register("wm.overview", wm.win.Class {
+        procedure: wm.Win.inert().raw(),
+        cursor: wm.Win.load_cursor(0, arrow),
+        background: wm.Win.stock_object(black_brush),
+    })?
+    // A tool window, so it stays out of the taskbar and Alt+Tab, and layered so that it can fade.
+    let ex = wm.win.WS_EX_TOPMOST | wm.win.WS_EX_TOOLWINDOW | wm.win.WS_EX_LAYERED
+    let window = wm.win.create("wm.overview", "wm overview", ex, screen, 0)?
+    window.disable_native_transitions()
+    Overview {
+        window,
+        screen,
+        shown: false,
+        opening: false,
+        scene: Scene {},
+        style,
+        animations,
+        fade: wm.animation.Spring.at(0.0),
+    }
+}
+
+/// The view's window, which the stage is kept above.
+pub fn Overview.window(o: Overview) -> wm.window.Window { o.window }
+
+pub fn Overview.is_open(o: Overview) -> bool { o.shown }
+
+pub fn Overview.configure(mut o: Overview, style: wm.config.OverviewStyle, animations: wm.animation.Animations) needs { wm.Win } {
+    o.finish()
+    o.style = style
+    o.animations = animations
+    let _ = wm.Win.invalidate(o.window.handle, 0, 0)
+}
+
+/// Whether the message was meant for the view's window.
+pub fn Overview.owns(o: Overview, message: wm.win.Message) -> bool { message.hwnd == o.window.handle }
+
+/// Opens the view. It comes on screen and takes the keyboard when `show` is next called.
+pub fn Overview.open(mut o: Overview) {
+    o.shown = true
+    o.opening = true
+}
+
+/// Sends every window's picture to its place in the view, the highlight with the focused one, and
+/// repaints the backdrop if it changed. The `placements` are the layout's, bottom-most picture first.
+/// Does nothing while the view is closed.
+pub fn Overview.show(
+    mut o: Overview,
+    layout: wm.layout.Workspaces<wm.window.Window>,
+    placements: Vec<wm.layout.Placement<wm.window.Window>>,
+    mut stage: wm.stage.Stage,
+) needs { wm.Win } {
+    if !o.shown { return }
+    let wm.layout.Active { index: active, count } = layout.active_workspace()
+    let map = Map.new(o.screen, layout.viewport(), count, o.style)
+    let slides: Vec<wm.animation.Slide<wm.window.Window>> = []
+    for placement in placements {
+        let rect = placement.rect ?? placement.window.bounds()
+        slides.push(wm.animation.Slide {
+            window: placement.window,
+            from: o.desktop(active, placement),
+            to: map.card(placement.workspace, rect),
+        })
+    }
+    stage.highlight(match layout.focused() {
+        .Some(window) => .Some(wm.stage.Ring { window, color: o.style.highlight, width: o.style.highlight_width })
+        .None => .None
+    })
+    stage.present(slides, o.screen, o.rate(), true)
+
+    let scene = Scene { active }
+    for workspace in 0..count { scene.rows.push(map.row(workspace)) }
+    for slide in slides {
+        scene.cards.push(Card { window: slide.window, rect: slide.to })
+        if !stage.shows(slide.window) { scene.blank.push(slide.to) }
+    }
+    if scene != o.scene {
+        o.scene = move scene
+        let _ = wm.Win.invalidate(o.window.handle, 0, 0)
+    }
+    if o.opening {
+        o.opening = false
+        o.fade.aim(255.0)
+        if o.rate().is_none() { o.fade.finish() }
+        o.blend()
+        let _ = wm.Win.show(o.window.handle, wm.win.SW_SHOW)
+        o.window.focus()
+    }
+}
+
+/// Zooms back out to the desktop: the pictures return to where the real windows are and the backdrop
+/// fades away. Give another window the keyboard first, or Windows picks one itself. The `placements` are
+/// stacked as for `show`.
+pub fn Overview.close(
+    mut o: Overview,
+    layout: wm.layout.Workspaces<wm.window.Window>,
+    placements: Vec<wm.layout.Placement<wm.window.Window>>,
+    mut stage: wm.stage.Stage,
+) needs { wm.Win } {
+    o.shown = false
+    o.opening = false
+    let active = layout.active_workspace().index
+    let slides: Vec<wm.animation.Slide<wm.window.Window>> = []
+    for placement in placements {
+        let rect = o.desktop(active, placement)
+        slides.push(wm.animation.Slide { window: placement.window, from: rect, to: rect })
+    }
+    stage.highlight(.None)
+    stage.present(slides, o.screen, o.rate(), false)
+    o.fade.aim(0.0)
+    if o.rate().is_none() { o.finish() }
+}
+
+/// Where the window's picture is on the desktop, seen from the view: the workspaces are stacked a screen
+/// apart, so the ones that aren't on screen lie above and below it.
+priv fn Overview.desktop(o: Overview, active: u64, placement: wm.layout.Placement<wm.window.Window>) -> wm.layout.Rect needs { wm.Win } {
+    let rect = placement.window.pose(placement.rect)
+    let below = placement.workspace.to_i32() - active.to_i32()
+    wm.layout.Rect { y: rect.y + below * o.screen.height, ..rect }
+}
+
+priv fn Overview.rate(o: Overview) -> Option<f64> { o.animations.rate(o.animations.overview) }
+
+pub fn Overview.animating(o: Overview) -> bool { !o.fade.settled() }
+
+/// Advances the backdrop's fade by `seconds`.
+pub fn Overview.tick(mut o: Overview, seconds: f64) needs { wm.Win } {
+    if o.fade.settled() { return }
+    match o.rate() {
+        .Some(rate) => o.fade.step(rate, seconds)
+        .None => o.fade.finish()
+    }
+    o.blend()
+    o.hide_when_faded()
+}
+
+/// Ends the fade now.
+pub fn Overview.finish(mut o: Overview) needs { wm.Win } {
+    o.fade.finish()
+    o.blend()
+    o.hide_when_faded()
+}
+
+priv fn Overview.blend(o: Overview) needs { wm.Win } {
+    let by_alpha: u32 = 2
+    let _ = wm.Win.set_alpha(o.window.handle, 0, std.num.clamp(o.fade.value(), 0, 255).to_u8(), by_alpha)
+}
+
+priv fn Overview.hide_when_faded(mut o: Overview) needs { wm.Win } {
+    if !o.shown && o.fade.settled() {
+        o.scene = Scene {}
+        let _ = wm.Win.show(o.window.handle, wm.win.SW_HIDE)
+    }
+}
+
+/// Paints the backdrop: the rows, their numbers, and a plain card for each window there's no picture of.
+/// Call it when Windows asks the view to paint.
+pub fn Overview.paint(o: Overview) needs { wm.Win } {
+    let gui_font: i32 = 17
+    let transparent: i32 = 1
+    let paint = wm.win.Paint {}
+    let dc = wm.Win.begin_paint(o.window.handle, mut paint)
+    let _ = wm.Win.select(dc, wm.Win.stock_object(gui_font))
+    let _ = wm.Win.set_back_mode(dc, transparent)
+    fill(dc, o.screen, o.style.background)
+    let _ = wm.Win.set_text_color(dc, o.style.highlight)
+    for i in 0..o.scene.rows.len() {
+        let row = o.scene.rows[i]
+        fill(dc, row, if i == o.scene.active { o.style.active_workspace } else { o.style.workspace })
+        let number = "${i + 1}"
+        let _ = wm.Win.draw_text(dc, row.x - row.height / 8, row.y, wm.win.wide(number), number.len.to_i32())
+    }
+    for rect in o.scene.blank { fill(dc, rect, o.style.card) }
+    let _ = wm.Win.end_paint(o.window.handle, paint)
+}
+
+priv fn fill(dc: u64, rect: wm.layout.Rect, color: u32) needs { wm.Win } {
+    let _ = wm.Win.set_brush_color(dc, color)
+    let _ = wm.Win.fill(dc, wm.win.Bounds.of(rect), wm.Win.stock_object(wm.win.DC_BRUSH))
+}
+
+/// What is drawn at a point in the view, the window on top winning. Anywhere level with a workspace's row
+/// counts as that workspace.
+pub fn Overview.target(o: Overview, x: i32, y: i32) -> Option<Target> {
+    let count = o.scene.cards.len()
+    for i in 0..count {
+        let card = o.scene.cards[count - 1 - i]
+        if card.rect.contains(x, y) { return .Some(.Window(card.window)) }
+    }
+    for i in 0..o.scene.rows.len() {
+        let row = o.scene.rows[i]
+        if y >= row.y && y < row.y + row.height { return .Some(.Workspace(i)) }
+    }
+    .None
+}
+
+pub fn Overview.destroy(o: Overview) needs { wm.Win } { let _ = wm.Win.destroy_window(o.window.handle) }

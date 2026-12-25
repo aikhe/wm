@@ -1,0 +1,50 @@
+namespace wm.stage
+
+priv const VIEWPORT: wm.layout.Rect = wm.layout.Rect { x: 0, y: 20, width: 1000, height: 800 }
+
+/// The window's start and end corners, if it has a slide.
+priv fn corners(slides: Vec<wm.animation.Slide<i32>>, window: i32) -> Option<[i32; 4]> {
+    for slide in slides {
+        if slide.window == window { return .Some([slide.from.x, slide.from.y, slide.to.x, slide.to.y]) }
+    }
+    .None
+}
+
+priv fn item(window: i32, x: i32, visible: bool, active: bool) -> SceneWindow<i32> {
+    SceneWindow { window, rect: wm.layout.Rect { x, ..VIEWPORT }, visible, active }
+}
+
+test "workspaces pass like pages while windows on both stay put" {
+    let slides = slides(
+        [item(1, 0, true, true), item(2, 0, false, false), item(3, 0, true, true), item(4, 0, false, false)],
+        [item(1, 0, false, false), item(2, 0, true, true), item(3, 0, true, true), item(4, 0, false, false)],
+        .Some(.Down),
+        VIEWPORT,
+    )
+    assert corners(slides, 1) == .Some([0, 20, 0, -780])
+    assert corners(slides, 2) == .Some([0, 820, 0, 20])
+    assert corners(slides, 3) == .Some([0, 20, 0, 20])
+    // Never on screen.
+    assert corners(slides, 4) == .None
+}
+
+test "a scroll brings columns from where they sat off screen" {
+    let before = [item(1, 0, true, true), item(2, 1000, false, true), item(3, 2000, false, true), item(4, 0, false, false)]
+    let after = [item(1, -2000, false, true), item(2, -1000, false, true), item(3, 0, true, true), item(4, 0, false, false)]
+    let slides = slides(before, after, .None, VIEWPORT)
+    assert corners(slides, 1) == .Some([0, 20, -2000, 20])
+    // In view at neither end, but it passes through.
+    assert corners(slides, 2) == .Some([1000, 20, -1000, 20])
+    assert corners(slides, 3) == .Some([2000, 20, 0, 20])
+    // Another workspace's.
+    assert corners(slides, 4) == .None
+}
+
+test "a window that only appears or goes without a slide isn't moved" {
+    let shown = item(1, 0, true, false)
+    let hidden = item(1, 0, false, false)
+    assert corners(slides([hidden], [shown], .None, VIEWPORT), 1) == .Some([0, 20, 0, 20])
+    assert slides([shown], [hidden], .None, VIEWPORT).is_empty()
+    // A window that's gone still leaves with its workspace.
+    assert corners(slides([shown], [], .Some(.Up), VIEWPORT), 1) == .Some([0, 20, 0, 820])
+}

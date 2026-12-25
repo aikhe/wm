@@ -1,0 +1,16 @@
+namespace wm.frame_clock
+
+test "frames advance by whole refreshes and a run starts with one" {
+    provide { wm.Win, std.sys.Clock.Live } {
+        let clock = FrameClock {}
+        let first = clock.wait()
+        assert first >= 1.0 / 500.0 && first <= 1.0 / 20.0
+        std.sys.Clock.sleep(std.time.Duration { ns: (first * 2.6e9).to_i64() })
+        let late = clock.wait()
+        let refreshes = late / first
+        assert std.f64.abs(refreshes - std.f64.round(refreshes)) < 1e-9 && refreshes >= 3.0
+        // Windows measures the refresh rate anew, so it can differ a little.
+        clock.rest()
+        assert std.f64.abs(clock.wait() - first) < first * 0.01
+    }
+}
