@@ -25,3 +25,30 @@ test "mapping the whole source keeps border offsets and a part-hidden window's s
     let whole = destination(visible, visible, at(7, 0, 506, 353), wm.win.Point { x: 520, y: 360 })
     assert whole == .Some(at(-7, 0, 520, 360))
 }
+
+test "a picture's size is asked for again only once its window has been resized" {
+    provide { wm.Win } {
+        wm.win.register("wm.thumbnail.test", wm.win.Class { procedure: wm.Win.inert().raw() })?
+        let area = wm.layout.Rect { width: 300, height: 200 }
+        let surface = wm.win.create("wm.thumbnail.test", "surface", wm.win.WS_EX_TOOLWINDOW, area, 0)?
+        let window = wm.win.create("wm.thumbnail.test", "source", wm.win.WS_EX_TOOLWINDOW, area, 0)?
+        // Windows only has pictures of windows that are shown, and cloaked is enough.
+        let _ = wm.Win.dwm_set(window.handle, wm.win.DWMWA_CLOAK, [1i32], 4)
+        let _ = wm.Win.show(window.handle, wm.win.SW_SHOWNOACTIVATE)
+        let .Some(picture) = Thumbnail.new(surface, window) else { assert false; return }
+        assert picture.steady && picture.size == wm.win.Point { x: 300, y: 200 }
+
+        picture.draw(at(10, 0, 300, 200), area)
+        assert picture.steady && picture.place == .Some(at(10, 0, 300, 200))
+        picture.draw(at(400, 0, 300, 200), area)
+        assert picture.place == .None
+
+        let _ = wm.Win.set_position(window.handle, 0, 50, 50, 320, 200, wm.win.SWP_NOACTIVATE | wm.win.SWP_NOZORDER)
+        let size = wm.win.Point {}
+        let _ = wm.Win.thumbnail_size(picture.handle, mut size)
+        assert picture.measure() == .Some(size) && !picture.steady
+        picture.close()
+        let _ = wm.Win.destroy_window(window.handle)
+        let _ = wm.Win.destroy_window(surface.handle)
+    }
+}

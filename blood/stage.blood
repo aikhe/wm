@@ -262,7 +262,7 @@ priv fn Stage.drop_gone(mut s: Stage) needs { wm.Win } {
     s.thumbnails = move kept
 }
 
-priv fn Stage.draw(s: Stage) needs { wm.Win } {
+priv fn Stage.draw(mut s: Stage) needs { wm.Win } {
     let clip = wm.layout.Rect { x: 0, y: 0, ..s.bounds }
     let nothing = wm.layout.Rect {}
     let sides = [nothing, nothing, nothing, nothing]

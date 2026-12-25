@@ -9,6 +9,14 @@ pub struct Thumbnail {
     /// Taken once, before the manager moves the window. Windows updates a window's place and its
     /// picture's size at different times, so mixing them on every frame makes the picture jump around.
     priv insets: Insets
+    /// How big the picture and the window were then.
+    priv size: wm.win.Point
+    priv outer: wm.win.Point
+    /// Whether the picture is still that size. Each call about a picture is a slow one, so it's only asked for
+    /// its size again once the window's own has changed. The picture's follows some frames later.
+    priv steady: bool
+    /// Where the whole picture was last put, or `None` while it isn't shown.
+    priv place: Option<wm.layout.Rect>
 }
 
 /// The invisible border round a window's visible frame.
@@ -53,17 +61,39 @@ pub fn Thumbnail.new(surface: wm.window.Window, window: wm.window.Window) -> Opt
     }
     let outer = wm.win.Bounds {}
     let measured = wm.Win.outer_bounds(window.handle, mut outer) != 0
-    let insets = if measured { Insets.capture(size, outer.rect(), window.bounds()) } else { Insets {} }
-    .Some(Thumbnail { window, handle, insets })
+    let frame = window.bounds()
+    let whole = wm.win.Point { x: outer.right - outer.left, y: outer.bottom - outer.top }
+    .Some(Thumbnail {
+        window,
+        handle,
+        insets: if measured { Insets.capture(size, outer.rect(), frame) } else { Insets {} },
+        size,
+        outer: whole,
+        // Otherwise the window has just been resized and its picture hasn't yet.
+        steady: measured && (size == whole || size == wm.win.Point { x: frame.width, y: frame.height }),
+        place: .None,
+    })
+}
+
+/// The picture's size now, or `None` once the window is gone.
+fn Thumbnail.measure(mut t: Thumbnail) -> Option<wm.win.Point> needs { wm.Win } {
+    if t.steady {
+        let outer = wm.win.Bounds {}
+        let there = wm.Win.outer_bounds(t.window.handle, mut outer) != 0
+        t.steady = there && outer.right - outer.left == t.outer.x && outer.bottom - outer.top == t.outer.y
+    }
+    if !t.steady && wm.Win.thumbnail_size(t.handle, mut t.size) < 0 { return .None }
+    .Some(t.size)
 }
 
 /// Shows the window's visible frame over `rect`, in the coordinates of the window the picture was
 /// made for, or hides it when none of `rect` is inside `clip`. A `rect` the size of the frame is
 /// drawn unscaled. Fails only once the window is gone, and an event says so.
-pub fn Thumbnail.draw(t: Thumbnail, rect: wm.layout.Rect, clip: wm.layout.Rect) needs { wm.Win } {
-    let size = wm.win.Point {}
-    if wm.Win.thumbnail_size(t.handle, mut size) < 0 { return }
+pub fn Thumbnail.draw(mut t: Thumbnail, rect: wm.layout.Rect, clip: wm.layout.Rect) needs { wm.Win } {
+    let .Some(size) = t.measure() else { return }
     let place = destination(rect, clip, t.insets.source(size), size)
+    if place == t.place { return }
+    t.place = place
     let has_destination: u32 = 1
     let has_visible: u32 = 8
     let has_client_only: u32 = 16
