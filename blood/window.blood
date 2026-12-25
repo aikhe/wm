@@ -1,0 +1,5 @@
+namespace wm.window
+
+/// A window's handle.
+@derive(Copy, Eq, Show)
+pub struct Window { pub handle: u64 }

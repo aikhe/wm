@@ -1,0 +1,5 @@
+namespace wm
+
+/// Something the user wrote that can't be used, and why.
+@derive(Eq, Show)
+pub struct Invalid { pub message: str }

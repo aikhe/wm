@@ -1,0 +1,47 @@
+/// Text read the way the Rust version reads it, where the standard library differs.
+namespace wm.text
+
+/// `text` without the white space around it, by Unicode's definition. `std.text.trim` only takes
+/// ASCII, which leaves the no-break spaces that come with settings copied from a web page.
+pub fn trim(text: str) -> str {
+    let start = text.len
+    let end: u64 = 0
+    let at: u64 = 0
+    for c: u32 in text.chars() {
+        let next = at + width_of(c)
+        if !is_space(c) {
+            if start == text.len { start = at }
+            end = next
+        }
+        at = next
+    }
+    if start < end { "${text[start..end]}" } else { "" }
+}
+
+/// Each line without its `\n` or `\r\n`. A `\r` ends a line only as part of `\r\n`.
+pub fn lines(text: str) -> Vec<str> {
+    let lines = text.split("\n")
+    let last = lines.len() - 1
+    for i in 0..last { lines[i] = std.text.strip_suffix(lines[i], "\r") ?? lines[i].clone() }
+    if lines[last].is_empty() { let _ = lines.pop() ?? "" }
+    lines
+}
+
+/// The whole number `text` is, or `None` if it isn't one or doesn't fit.
+pub fn int(text: str) -> Option<i32> {
+    try { .Some(std.num.parse_i32(text)?) } catch { Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+pub fn index(text: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(text)?) } catch { Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+/// How many bytes `c` takes in UTF-8.
+priv fn width_of(c: u32) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+priv fn is_space(c: u32) -> bool {
+    c >= 0x09 && c <= 0x0d || c == 0x20 || c == 0x85 || c == 0xa0 || c == 0x1680
+        || c >= 0x2000 && c <= 0x200a || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}

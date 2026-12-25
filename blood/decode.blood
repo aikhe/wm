@@ -1,0 +1,58 @@
+/// Typed values out of a TOML document. `at` is the setting's full name, which errors give.
+namespace wm.decode
+
+/// The document's settings. An editor's byte order marks are skipped.
+pub fn document(text: str) -> toml.Value fails { wm.Invalid } {
+    let bare = text.clone()
+    while bare.starts_with("\u{feff}") { bare = std.text.strip_prefix(bare, "\u{feff}") ?? "" }
+    toml.parse(bare) catch {
+        toml.Error { line, col, msg, .. } => fail wm.Invalid { message: "line $line, column $col: $msg" }
+    }
+}
+
+pub fn unknown(at: str) -> wm.Invalid { wm.Invalid { message: "$at: unknown setting" } }
+
+pub fn wrong(at: str, wanted: str) -> wm.Invalid { wm.Invalid { message: "$at must be $wanted" } }
+
+/// The name of the setting `key` within `at`, which is empty for the whole document.
+pub fn within(at: str, key: str) -> str { if at.is_empty() { key.clone() } else { "$at.$key" } }
+
+pub fn table(value: toml.Value, at: str) -> Vec<toml.Entry> fails { wm.Invalid } {
+    if value is .Table(entries) { entries.clone() } else { fail wrong(at, "a table") }
+}
+
+pub fn array(value: toml.Value, at: str) -> Vec<toml.Value> fails { wm.Invalid } {
+    if value is .Array(items) { items.clone() } else { fail wrong(at, "a list") }
+}
+
+pub fn text(value: toml.Value, at: str) -> str fails { wm.Invalid } {
+    if value is .Str(v) { v.clone() } else { fail wrong(at, "text") }
+}
+
+pub fn flag(value: toml.Value, at: str) -> bool fails { wm.Invalid } {
+    if value is .Bool(v) { v } else { fail wrong(at, "true or false") }
+}
+
+pub fn int(value: toml.Value, at: str) -> i32 fails { wm.Invalid } {
+    if value is .Int(v) && v >= -2147483648 && v <= 2147483647 { v.to_i32() } else { fail wrong(at, "a whole number") }
+}
+
+/// A whole number that isn't negative.
+pub fn count(value: toml.Value, at: str) -> u32 fails { wm.Invalid } {
+    if value is .Int(v) && v >= 0 && v <= 4294967295 { v.to_u32() } else { fail wrong(at, "a whole number from 0") }
+}
+
+pub fn texts(value: toml.Value, at: str) -> Vec<str> fails { wm.Invalid } {
+    let texts: Vec<str> = []
+    for item in array(value, at)? { texts.push(text(item, "$at[${texts.len()}]")?) }
+    texts
+}
+
+/// One text or a list of them.
+pub fn one_or_more(value: toml.Value, at: str) -> Vec<str> fails { wm.Invalid } {
+    match value {
+        .Str(v) => [v.clone()]
+        .Array(_) => texts(value, at)?
+        _ => fail wrong(at, "text or a list of texts")
+    }
+}

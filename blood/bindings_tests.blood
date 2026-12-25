@@ -1,0 +1,93 @@
+namespace wm.bindings
+
+priv fn chord(text: str) -> Chord { Chord.parse(text) ?? Chord { modifiers: 0, key: 0 } }
+
+priv fn overriding(name: str, texts: Vec<str>) -> std.BTreeMap<str, Vec<str>> {
+    let overrides: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    overrides.insert(name.clone(), texts.clone())
+    overrides
+}
+
+/// Why the overrides are refused, or nothing if they aren't.
+priv fn refusal(overrides: std.BTreeMap<str, Vec<str>>) -> str {
+    try {
+        let _ = compile(overrides, [])?
+        ""
+    } catch { wm.Invalid { message } => message }
+}
+
+test "action names round trip" {
+    for i in 0..DEFAULTS.len { assert action_index(DEFAULTS[i].0) == .Some(i) }
+    assert action_index("unknown") == .None
+}
+
+test "aliases and case cannot hide duplicate bindings" {
+    assert Chord.parse("shift+ALT+Ctrl+equals")? == Chord.parse("control+alt+SHIFT+=")?
+    assert refusal(overriding("focus_left", ["alt+l"])) == "hotkeys.focus_right conflicts with hotkeys.focus_left (Alt+L)"
+    for text in ["Alt+Alt+H", "Alt+H+J", "F25", "F0", "Alt", "", "Alt+"] { assert chord(text).key == 0 }
+}
+
+test "an action can have several keys or none" {
+    let overrides = overriding("focus_left", ["Alt+H", "Alt+A"])
+    overrides.insert("overview", [])
+    let bindings = compile(overrides, [])?
+    let focus_left = [binding.chord for binding in bindings if binding.action == .Focus(.Left)]
+    assert focus_left == [chord("Alt+H"), chord("Alt+A")]
+    assert [binding.chord for binding in bindings if binding.action == .Overview].is_empty()
+    assert refusal(overriding("focus_left", ["Alt+H", "Alt+L"])).contains("conflicts")
+    assert refusal(overriding("quit", [])) == "hotkeys.quit must remain bound"
+}
+
+test "failed rebinding rolls back additions and preserves old actions" {
+    let none: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    let old = compile(none, [])?
+    let keys = Hotkeys { bindings: [] }
+    keys.replace_with(old.clone(), { _ => Option<str>.None }, { _ => () })?
+    let overrides = overriding("focus_left", ["Alt+U"])
+    overrides.insert("focus_right", ["Alt+I"])
+    let added: Vec<Chord> = []
+    let undone: Vec<Chord> = []
+    let message = try {
+        keys.replace_with(
+            compile(overrides, [])?,
+            { chord =>
+                if chord.key == 0x49 {
+                    Option<str>.Some("in use by another app")
+                } else {
+                    added.push(chord)
+                    .None
+                }
+            },
+            { chord => undone.push(chord) },
+        )?
+        ""
+    } catch { wm.Invalid { message } => message }
+    assert message == "couldn't register hotkeys.focus_right: in use by another app; previous settings kept"
+    assert keys.bindings == old
+    assert added == undone && added == [chord("Alt+U")]
+}
+
+test "swapping actions on existing chords does not reregister keys" {
+    let none: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    let keys = Hotkeys { bindings: compile(none, [])? }
+    let overrides = overriding("focus_left", ["Alt+L"])
+    overrides.insert("focus_right", ["Alt+H"])
+    let registered: u64 = 0
+    let unregistered: u64 = 0
+    keys.replace_with(
+        compile(overrides, [])?,
+        { _ =>
+            registered += 1
+            Option<str>.None
+        },
+        { _ => unregistered += 1 },
+    )?
+    assert registered == 0 && unregistered == 0
+    assert keys.action(chord("Alt+H").id()) == .Some(.Focus(.Right))
+}
+
+test "pausing keeps only the keys that end it" {
+    let none: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    let kept = [binding.action for binding in pause_bindings(compile(none, [])?)]
+    assert kept == [Action.TogglePause, Action.Quit, Action.Reload]
+}

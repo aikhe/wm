@@ -1,0 +1,240 @@
+/// Configuration is compiled into chords and typed actions before it reaches the input loop.
+/// Rebinding registers additions before removing old keys.
+namespace wm.bindings
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Focus(wm.layout.Direction)
+    Move(wm.layout.Direction)
+    Workspace(u64)
+    Send(u64)
+    CycleWidth
+    /// Sign of the configured resize step.
+    Resize(i32)
+    ToggleFull
+    Toggle(wm.layout.Mode)
+    ScratchpadMark
+    ScratchpadToggle
+    TogglePause
+    Overview
+    Close
+    Quit
+    Reload
+    /// Index into the config's setups.
+    LoadSetup(u64)
+    SaveSetup(u64)
+}
+
+/// Each action's name in the config, its key and what it does.
+pub const DEFAULTS: [(str, str, Action); 40] = [
+    ("focus_left", "Alt+H", .Focus(.Left)),
+    ("focus_right", "Alt+L", .Focus(.Right)),
+    ("focus_up", "Alt+K", .Focus(.Up)),
+    ("focus_down", "Alt+J", .Focus(.Down)),
+    ("move_left", "Alt+Shift+H", .Move(.Left)),
+    ("move_right", "Alt+Shift+L", .Move(.Right)),
+    ("move_up", "Alt+Shift+K", .Move(.Up)),
+    ("move_down", "Alt+Shift+J", .Move(.Down)),
+    ("workspace_1", "Alt+1", .Workspace(0)),
+    ("workspace_2", "Alt+2", .Workspace(1)),
+    ("workspace_3", "Alt+3", .Workspace(2)),
+    ("workspace_4", "Alt+4", .Workspace(3)),
+    ("workspace_5", "Alt+5", .Workspace(4)),
+    ("workspace_6", "Alt+6", .Workspace(5)),
+    ("workspace_7", "Alt+7", .Workspace(6)),
+    ("workspace_8", "Alt+8", .Workspace(7)),
+    ("workspace_9", "Alt+9", .Workspace(8)),
+    ("send_1", "Alt+Shift+1", .Send(0)),
+    ("send_2", "Alt+Shift+2", .Send(1)),
+    ("send_3", "Alt+Shift+3", .Send(2)),
+    ("send_4", "Alt+Shift+4", .Send(3)),
+    ("send_5", "Alt+Shift+5", .Send(4)),
+    ("send_6", "Alt+Shift+6", .Send(5)),
+    ("send_7", "Alt+Shift+7", .Send(6)),
+    ("send_8", "Alt+Shift+8", .Send(7)),
+    ("send_9", "Alt+Shift+9", .Send(8)),
+    ("cycle_width", "Alt+R", .CycleWidth),
+    ("resize_narrower", "Alt+Minus", .Resize(-1)),
+    ("resize_wider", "Alt+Equals", .Resize(1)),
+    ("toggle_full", "Alt+F", .ToggleFull),
+    ("toggle_float", "Alt+T", .Toggle(.Floating)),
+    ("toggle_sticky", "Alt+Shift+T", .Toggle(.Sticky)),
+    ("toggle_top", "Ctrl+Alt+Shift+T", .Toggle(.OnTop)),
+    ("scratchpad_mark", "Alt+Shift+Backslash", .ScratchpadMark),
+    ("scratchpad_toggle", "Alt+Backslash", .ScratchpadToggle),
+    ("toggle_pause", "Alt+Shift+P", .TogglePause),
+    ("overview", "Alt+O", .Overview),
+    ("close", "Alt+Shift+W", .Close),
+    ("quit", "Alt+Shift+E", .Quit),
+    ("reload", "Alt+Shift+R", .Reload),
+]
+
+pub fn action_index(name: str) -> Option<u64> {
+    for i in 0..DEFAULTS.len { if DEFAULTS[i].0 == name { return .Some(i) } }
+    .None
+}
+
+/// The minimal set of hotkeys kept active while tiling is paused, so every other shortcut passes
+/// straight through to applications.
+pub fn pause_bindings(bindings: Vec<Binding>) -> Vec<Binding> {
+    [binding.clone() for binding in bindings if binding.action is .TogglePause | .Quit | .Reload]
+}
+
+@derive(Copy, Eq, Show)
+pub struct Chord {
+    pub modifiers: u32
+    pub key: u32
+}
+
+/// Stable across reloads, even if its action changes. All keys fit a byte.
+pub fn Chord.id(c: Chord) -> i32 { (c.modifiers * 256 + c.key).to_i32() }
+
+pub fn Chord.parse(text: str) -> Chord fails { wm.Invalid } {
+    let chord = Chord { modifiers: 0, key: 0 }
+    for part in text.split("+") {
+        let token = std.text.ascii_lower_str(wm.text.trim(part))
+        let modifier: u32 = match token {
+            "alt" => 1
+            "ctrl" | "control" => 2
+            "shift" => 4
+            "win" | "super" => 8
+            _ => 0
+        }
+        if modifier != 0 {
+            if chord.modifiers & modifier != 0 { fail wm.Invalid { message: "repeated modifier in `$text`" } }
+            chord.modifiers |= modifier
+            continue
+        }
+        let .Some(key) = parse_key(token) else { fail wm.Invalid { message: "unknown key in `$text`" } }
+        if chord.key != 0 { fail wm.Invalid { message: "more than one key in `$text`" } }
+        chord.key = key
+    }
+    if chord.key == 0 { fail wm.Invalid { message: "missing key in `$text`" } }
+    chord
+}
+
+/// The virtual-key code of a key named in lower case.
+priv fn parse_key(text: str) -> Option<u32> {
+    let bytes: [u8] = text
+    if bytes.len == 1 {
+        let byte = bytes[0]
+        if byte >= 'a' && byte <= 'z' { return .Some(byte.to_u32() - 32) }
+        if byte >= '0' && byte <= '9' { return .Some(byte.to_u32()) }
+    }
+    if bytes.len > 1 && bytes[0] == 'f' {
+        let number = std.num.parse_u32(text[1..]) ?? 0
+        if number >= 1 && number <= 24 { return .Some(0x6f + number) }
+    }
+    let key: u32 = match text {
+        "left" => 0x25
+        "up" => 0x26
+        "right" => 0x27
+        "down" => 0x28
+        "space" => 0x20
+        "tab" => 9
+        "enter" | "return" => 13
+        "escape" | "esc" => 27
+        "backspace" => 8
+        "delete" => 0x2e
+        "insert" => 0x2d
+        "home" => 0x24
+        "end" => 0x23
+        "pageup" => 0x21
+        "pagedown" => 0x22
+        "minus" | "-" => 0xbd
+        "equals" | "=" => 0xbb
+        "comma" | "," => 0xbc
+        "period" | "." => 0xbe
+        "semicolon" | ";" => 0xba
+        "slash" | "/" => 0xbf
+        "backslash" | "\\" => 0xdc
+        "leftbracket" | "[" => 0xdb
+        "rightbracket" | "]" => 0xdd
+        "quote" | "'" => 0xde
+        "backtick" | "`" => 0xc0
+        _ => return .None
+    }
+    .Some(key)
+}
+
+@derive(Eq, Show)
+pub struct Binding {
+    pub chord: Chord
+    pub action: Action
+    pub name: str
+}
+
+/// Keys for one action. Blank ones are skipped.
+pub struct Keys {
+    /// What errors call them.
+    pub label: str
+    pub texts: Vec<str>
+    pub action: Action
+}
+
+/// `overrides` holds the config's `[hotkeys]`. `extra` binds keys set outside it, such as a
+/// setup's.
+pub fn compile(overrides: std.BTreeMap<str, Vec<str>>, extra: Vec<Keys>) -> Vec<Binding> fails { wm.Invalid } {
+    for name in overrides.keys_cloned() {
+        if action_index(name).is_none() { fail wm.Invalid { message: "unknown hotkeys action `$name`" } }
+    }
+    let bindings: Vec<Binding> = []
+    for (name, default, action) in DEFAULTS {
+        let texts = overrides.get_cloned(name) ?? [default.clone()]
+        bind(mut bindings, Keys { label: "hotkeys.$name", texts, action })?
+    }
+    for keys in extra { bind(mut bindings, keys)? }
+    bindings
+}
+
+priv fn bind(mut bindings: Vec<Binding>, keys: Keys) fails { wm.Invalid } {
+    let bound = false
+    for untrimmed in keys.texts {
+        let text = wm.text.trim(untrimmed)
+        if text.is_empty() { continue }
+        let chord = Chord.parse(text) catch {
+            wm.Invalid { message } => fail wm.Invalid { message: "${keys.label}: $message" }
+        }
+        for other in bindings {
+            if other.chord == chord {
+                fail wm.Invalid { message: "${keys.label} conflicts with ${other.name} ($text)" }
+            }
+        }
+        bindings.push(Binding { chord, action: keys.action, name: keys.label.clone() })
+        bound = true
+    }
+    if !bound && keys.action is .Quit { fail wm.Invalid { message: "hotkeys.quit must remain bound" } }
+}
+
+/// The hotkeys registered with Windows.
+pub struct Hotkeys { pub bindings: Vec<Binding> }
+
+/// Swaps in `bindings`, registering the new chords before letting go of the old ones. If one can't
+/// be registered, for which `register` returns the reason, those added so far are undone and the old bindings stay.
+pub fn Hotkeys.replace_with(
+    mut h: Hotkeys,
+    move bindings: Vec<Binding>,
+    register: |Chord| -> Option<str>,
+    unregister: |Chord| -> (),
+) fails { wm.Invalid } {
+    let added: Vec<Chord> = []
+    for binding in bindings {
+        if has(h.bindings, binding.chord) { continue }
+        if register(binding.chord) is .Some(why) {
+            for chord in added { unregister(chord) }
+            fail wm.Invalid { message: "couldn't register ${binding.name}: $why; previous settings kept" }
+        }
+        added.push(binding.chord)
+    }
+    for old in h.bindings { if !has(bindings, old.chord) { unregister(old.chord) } }
+    h.bindings = move bindings
+}
+
+priv fn has(bindings: Vec<Binding>, chord: Chord) -> bool {
+    bindings.find_index({ binding => binding.chord == chord }).is_some()
+}
+
+pub fn Hotkeys.action(h: Hotkeys, id: i32) -> Option<Action> {
+    for binding in h.bindings { if binding.chord.id() == id { return .Some(binding.action) } }
+    .None
+}

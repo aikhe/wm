@@ -1,0 +1,203 @@
+/// Reads the document's tables. Missing settings keep their defaults and unknown ones are refused.
+namespace wm.config
+
+priv fn read_document(document: toml.Value) -> Document fails { wm.Invalid } {
+    let d = Document {
+        workspaces: [],
+        layout: Layout.default(),
+        behavior: Behavior.default(),
+        overview: Overview.default(),
+        gestures: Gestures {},
+        animations: wm.animation.Animations {},
+        hotkeys: std.BTreeMap.new(),
+        agent_allow: [name.clone() for (name, _, action) in wm.bindings.DEFAULTS if !(action is .Close | .Quit)],
+        window_rules: [],
+        setups: std.BTreeMap.new(),
+    }
+    for entry in wm.decode.table(document, "")? {
+        let at = entry.key.clone()
+        match entry.key {
+            "workspaces" => { d.workspaces = wm.decode.texts(entry.value, at)? }
+            "layout" => { d.layout = read_layout(entry.value, at)? }
+            "behavior" => { d.behavior = read_behavior(entry.value, at)? }
+            "overview" => { d.overview = read_overview(entry.value, at)? }
+            "gestures" => { d.gestures = read_gestures(entry.value, at)? }
+            "animations" => { d.animations = read_animations(entry.value, at)? }
+            "hotkeys" => {
+                for hotkey in wm.decode.table(entry.value, at)? {
+                    d.hotkeys.insert(hotkey.key.clone(), wm.decode.one_or_more(hotkey.value, wm.decode.within(at, hotkey.key))?)
+                }
+            }
+            "agent" => {
+                for setting in wm.decode.table(entry.value, at)? {
+                    let name = wm.decode.within(at, setting.key)
+                    if setting.key != "allow" { fail wm.decode.unknown(name) }
+                    d.agent_allow = wm.decode.texts(setting.value, name)?
+                }
+            }
+            "window_rules" => {
+                for rule in wm.decode.array(entry.value, at)? {
+                    d.window_rules.push(read_rule(rule, "$at[${d.window_rules.len()}]")?)
+                }
+            }
+            "setups" => {
+                for setup in wm.decode.table(entry.value, at)? {
+                    d.setups.insert(setup.key.clone(), read_setup(setup.value, wm.decode.within(at, setup.key))?)
+                }
+            }
+            _ => fail wm.decode.unknown(at)
+        }
+    }
+    d
+}
+
+/// The apps of each setup in setups.toml.
+priv fn read_saved(text: str) -> std.BTreeMap<str, Vec<wm.setups.App>> fails { wm.Invalid } {
+    let saved: std.BTreeMap<str, Vec<wm.setups.App>> = std.BTreeMap.new()
+    for entry in wm.decode.table(wm.decode.document(text)?, "")? {
+        saved.insert(entry.key.clone(), wm.setups.read_apps(entry.value, entry.key)?)
+    }
+    saved
+}
+
+priv fn read_layout(value: toml.Value, at: str) -> Layout fails { wm.Invalid } {
+    let layout = Layout.default()
+    for entry in wm.decode.table(value, at)? {
+        let name = wm.decode.within(at, entry.key)
+        match entry.key {
+            "gap" => { layout.gap = wm.decode.int(entry.value, name)? }
+            "default_width" => { layout.default_width = wm.decode.text(entry.value, name)? }
+            "width_presets" => { layout.width_presets = wm.decode.texts(entry.value, name)? }
+            "min_width_percent" => { layout.min_width_percent = wm.decode.int(entry.value, name)? }
+            "resize_step_percent" => { layout.resize_step_percent = wm.decode.int(entry.value, name)? }
+            "reserved_top" => { layout.reserved_top = wm.decode.int(entry.value, name)? }
+            "reserved_bottom" => { layout.reserved_bottom = wm.decode.int(entry.value, name)? }
+            "reserved_left" => { layout.reserved_left = wm.decode.int(entry.value, name)? }
+            "reserved_right" => { layout.reserved_right = wm.decode.int(entry.value, name)? }
+            _ => fail wm.decode.unknown(name)
+        }
+    }
+    layout
+}
+
+priv fn read_behavior(value: toml.Value, at: str) -> Behavior fails { wm.Invalid } {
+    let behavior = Behavior.default()
+    for entry in wm.decode.table(value, at)? {
+        let name = wm.decode.within(at, entry.key)
+        match entry.key {
+            "wrap_focus" => { behavior.wrap_focus = wm.decode.flag(entry.value, name)? }
+            "wrap_move" => { behavior.wrap_move = wm.decode.flag(entry.value, name)? }
+            "remember_modes" => { behavior.remember_modes = wm.decode.flag(entry.value, name)? }
+            "remember_widths" => { behavior.remember_widths = wm.decode.flag(entry.value, name)? }
+            "remember_workspaces" => { behavior.remember_workspaces = wm.decode.flag(entry.value, name)? }
+            "float_dialogs" => { behavior.float_dialogs = wm.decode.flag(entry.value, name)? }
+            "floating_above_tiled" => { behavior.floating_above_tiled = wm.decode.flag(entry.value, name)? }
+            "log_events" => { behavior.log_events = wm.decode.flag(entry.value, name)? }
+            "startup_setup" => { behavior.startup_setup = wm.decode.text(entry.value, name)? }
+            _ => fail wm.decode.unknown(name)
+        }
+    }
+    behavior
+}
+
+priv fn read_overview(value: toml.Value, at: str) -> Overview fails { wm.Invalid } {
+    let overview = Overview.default()
+    for entry in wm.decode.table(value, at)? {
+        let name = wm.decode.within(at, entry.key)
+        match entry.key {
+            "background" => { overview.background = wm.decode.text(entry.value, name)? }
+            "workspace" => { overview.workspace = wm.decode.text(entry.value, name)? }
+            "active_workspace" => { overview.active_workspace = wm.decode.text(entry.value, name)? }
+            "card" => { overview.card = wm.decode.text(entry.value, name)? }
+            "highlight" => { overview.highlight = wm.decode.text(entry.value, name)? }
+            "highlight_width" => { overview.highlight_width = wm.decode.int(entry.value, name)? }
+            "margin" => { overview.margin = wm.decode.text(entry.value, name)? }
+            "row_gap" => { overview.row_gap = wm.decode.text(entry.value, name)? }
+            "max_row_height" => { overview.max_row_height = wm.decode.text(entry.value, name)? }
+            "bare_hotkeys" => { overview.bare_hotkeys = wm.decode.flag(entry.value, name)? }
+            "arrow_keys" => { overview.arrow_keys = wm.decode.flag(entry.value, name)? }
+            "enter_escape_close" => { overview.enter_escape_close = wm.decode.flag(entry.value, name)? }
+            _ => fail wm.decode.unknown(name)
+        }
+    }
+    overview
+}
+
+priv fn read_gestures(value: toml.Value, at: str) -> Gestures fails { wm.Invalid } {
+    let gestures = Gestures {}
+    for entry in wm.decode.table(value, at)? {
+        let name = wm.decode.within(at, entry.key)
+        match entry.key {
+            "enabled" => { gestures.enabled = wm.decode.flag(entry.value, name)? }
+            "fingers" => { gestures.fingers = wm.decode.count(entry.value, name)? }
+            "natural" => { gestures.natural = wm.decode.flag(entry.value, name)? }
+            "horizontal" => { gestures.horizontal = wm.decode.flag(entry.value, name)? }
+            "vertical" => { gestures.vertical = wm.decode.flag(entry.value, name)? }
+            "threshold_percent" => { gestures.threshold_percent = wm.decode.int(entry.value, name)? }
+            "sensitivity" => { gestures.sensitivity = wm.decode.int(entry.value, name)? }
+            _ => fail wm.decode.unknown(name)
+        }
+    }
+    gestures
+}
+
+priv fn read_animations(value: toml.Value, at: str) -> wm.animation.Animations fails { wm.Invalid } {
+    let animations = wm.animation.Animations {}
+    for entry in wm.decode.table(value, at)? {
+        let name = wm.decode.within(at, entry.key)
+        match entry.key {
+            "enabled" => { animations.enabled = wm.decode.flag(entry.value, name)? }
+            "horizontal" => { animations.horizontal = read_transition(entry.value, name)? }
+            "workspaces" => { animations.workspaces = read_transition(entry.value, name)? }
+            "overview" => { animations.overview = read_transition(entry.value, name)? }
+            _ => fail wm.decode.unknown(name)
+        }
+    }
+    animations
+}
+
+priv fn read_transition(value: toml.Value, at: str) -> wm.animation.Transition fails { wm.Invalid } {
+    let transition = wm.animation.Transition {}
+    for entry in wm.decode.table(value, at)? {
+        let name = wm.decode.within(at, entry.key)
+        match entry.key {
+            "enabled" => { transition.enabled = wm.decode.flag(entry.value, name)? }
+            "duration_ms" => { transition.duration_ms = wm.decode.count(entry.value, name)? }
+            _ => fail wm.decode.unknown(name)
+        }
+    }
+    transition
+}
+
+priv fn read_rule(value: toml.Value, at: str) -> WindowRule fails { wm.Invalid } {
+    let rule = WindowRule {}
+    for entry in wm.decode.table(value, at)? {
+        let name = wm.decode.within(at, entry.key)
+        match entry.key {
+            "exe" => { rule.exe = .Some(wm.decode.text(entry.value, name)?) }
+            "class" => { rule.class = .Some(wm.decode.text(entry.value, name)?) }
+            "title_contains" => { rule.title_contains = .Some(wm.decode.text(entry.value, name)?) }
+            "mode" => { rule.mode = .Some(wm.setups.RuleMode.read(entry.value, name)?) }
+            "width" => { rule.width = .Some(wm.decode.int(entry.value, name)?) }
+            "full_width" => { rule.full_width = .Some(wm.decode.flag(entry.value, name)?) }
+            "workspace" => { rule.workspace = .Some(wm.setups.Spot.read(entry.value, name)?) }
+            "focus" => { rule.focus = .Some(wm.decode.flag(entry.value, name)?) }
+            _ => fail wm.decode.unknown(name)
+        }
+    }
+    rule
+}
+
+priv fn read_setup(value: toml.Value, at: str) -> SetupDocument fails { wm.Invalid } {
+    let setup = SetupDocument { key: [], save_key: .None, apps: .None }
+    for entry in wm.decode.table(value, at)? {
+        let name = wm.decode.within(at, entry.key)
+        match entry.key {
+            "key" => { setup.key = wm.decode.one_or_more(entry.value, name)? }
+            "save_key" => { setup.save_key = .Some(wm.decode.one_or_more(entry.value, name)?) }
+            "apps" => { setup.apps = .Some(wm.setups.read_apps(entry.value, name)?) }
+            _ => fail wm.decode.unknown(name)
+        }
+    }
+    setup
+}

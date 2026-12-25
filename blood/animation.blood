@@ -16,18 +16,14 @@ pub struct Transition {
     pub duration_ms: u32 = 300
 }
 
-/// Settings that can't be used, and why.
-@derive(Eq, Show)
-pub struct Invalid { pub message: str }
-
-pub fn Animations.validate(a: Animations) fails { Invalid } {
+pub fn Animations.validate(a: Animations) fails { wm.Invalid } {
     for (name, transition) in [
         ("horizontal", a.horizontal),
         ("workspaces", a.workspaces),
         ("overview", a.overview),
     ] {
         if transition.duration_ms > 2000 {
-            fail Invalid { message: "animations.$name.duration_ms must be 0 to 2000" }
+            fail wm.Invalid { message: "animations.$name.duration_ms must be 0 to 2000" }
         }
     }
 }

@@ -1,0 +1,99 @@
+/// Where each window was when wm last changed or exited, so that the windows still open when it
+/// starts again (or after a crash) go back to their workspaces and columns, kept as they were.
+///
+/// The session lives in `%APPDATA%\wm\session.txt`, an optional `# active\tN` header followed by one
+/// window per line in layout order, with tabs between its mode (`tiled`, `float`, `sticky`, `top`,
+/// or `scratch`), its workspace counted from 0 at the top, its handle, its program's file name, its
+/// window class and, when tiled, its column width in pixels and then `full`.
+namespace wm.session
+
+/// A window as the layout kept it.
+@derive(Eq, Show)
+pub struct Entry {
+    pub window: wm.window.Window
+    pub mode: wm.layout.Mode
+    /// Whether this window belongs to the scratchpad.
+    pub scratchpad: bool
+    /// Meaningless for windows shown on every workspace or in the scratchpad.
+    pub workspace: u64
+    /// Its program's file name and window class, since Windows reuses the handles of closed
+    /// windows.
+    pub exe: str
+    pub class: str
+    pub width: Option<wm.layout.Width>
+}
+
+/// Whether this is the window as it was saved, and not a later one that was given its handle.
+pub fn Entry.matches(e: Entry, window: wm.window.Window, exe: str, class: str) -> bool {
+    e.window == window && e.exe == exe && e.class == class
+}
+
+@derive(Eq, Show)
+pub struct Saved {
+    pub active: Option<u64>
+    pub entries: Vec<Entry>
+}
+
+pub fn default_path() -> Option<str> needs { std.sys.Env } { wm.files.data_path("session.txt") }
+
+/// The windows saved last. A missing or unreadable file means none.
+pub fn load() -> Saved needs { std.sys.Env, std.sys.Fs } { load_from(default_path() ?? "") }
+
+pub fn load_from(path: str) -> Saved needs { std.sys.Fs } { parse(std.sys.Fs.read_text(path) ?? "") }
+
+/// Renders the session to its exact on-disk text.
+pub fn render(active: u64, entries: Vec<Entry>) -> str {
+    let text = "# active\t$active\n"
+    for entry in entries {
+        let word = if entry.scratchpad { "scratch" } else { wm.rules.word_of(entry.mode) }
+        text.push("$word\t${entry.workspace}\t${entry.window.handle}\t${entry.exe}\t${entry.class}")
+        if entry.width is .Some(width) {
+            text.push("\t${width.pixels}")
+            if width.full { text.push("\tfull") }
+        }
+        text.push("\n")
+    }
+    text
+}
+
+/// Writes the session, or prints why it couldn't.
+pub fn save(path: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    wm.files.replace(path, text) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("couldn't save $path: $kind")
+    }
+}
+
+/// Lines that aren't a window or `# active` header are skipped.
+pub fn parse(text: str) -> Saved {
+    let saved = Saved { active: .None, entries: [] }
+    for line in wm.text.lines(text) {
+        if line.starts_with("# active\t") {
+            let index = wm.text.trim(std.text.strip_prefix(line, "# active\t") ?? "")
+            if wm.text.index(index) is .Some(active) { saved.active = .Some(active) }
+            continue
+        }
+        if parse_entry(line.split("\t")) is .Some(entry) { saved.entries.push(entry.clone()) }
+    }
+    saved
+}
+
+priv fn parse_entry(fields: Vec<str>) -> Option<Entry> {
+    if fields.len() < 5 { return .None }
+    let scratchpad = fields[0] == "scratch"
+    let mode = if scratchpad { wm.layout.Mode.Floating } else { wm.rules.mode_of(fields[0])? }
+    let .Some(workspace) = wm.text.index(fields[1]) else { return .None }
+    let .Some(handle) = wm.text.index(fields[2]) else { return .None }
+    let width: Option<wm.layout.Width> = .None
+    if fields.len() > 5 && wm.text.int(fields[5]) is .Some(pixels) {
+        width = .Some(wm.layout.Width { pixels, full: fields.len() > 6 && fields[6] == "full" })
+    }
+    .Some(Entry {
+        window: wm.window.Window { handle },
+        mode,
+        scratchpad,
+        workspace,
+        exe: fields[3].clone(),
+        class: fields[4].clone(),
+        width,
+    })
+}

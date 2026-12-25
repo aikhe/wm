@@ -1,8 +1,8 @@
-/// `wm`: the parts of the window manager that never touch Win32. Pure layout, motion and learned
-/// rules, ported from `src/layout.rs`, `src/layout/workspaces.rs`, `src/animation.rs` and
-/// `src/rules.rs`.
+/// `wm`: the parts of the window manager that never touch Win32, ported from the Rust modules of the
+/// same names in `src/`: layout, motion, hotkey parsing, settings, setups, session and learned rules.
 Package {
     name: "wm"
     toolchain: "0.0.23"
     caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "toml", source: .Blood }]
 }

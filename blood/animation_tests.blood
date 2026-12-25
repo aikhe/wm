@@ -98,6 +98,6 @@ test "a duration over two seconds is refused by name" {
     let message = try {
         over.validate()?
         ""
-    } catch { Invalid { message } => message }
+    } catch { wm.Invalid { message } => message }
     assert message == "animations.workspaces.duration_ms must be 0 to 2000"
 }

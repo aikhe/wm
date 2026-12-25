@@ -1,0 +1,169 @@
+namespace wm.config
+
+priv fn parse(text: str) -> Config fails { wm.Invalid } { Config.parse_with(text, "")? }
+
+/// Why the config is refused, or nothing if it isn't.
+priv fn refusal(text: str) -> str {
+    try {
+        let _ = parse(text)?
+        ""
+    } catch { wm.Invalid { message } => message }
+}
+
+priv fn learned(workspace: Option<str>) -> wm.rules.Rule {
+    wm.rules.Rule { workspace: workspace.clone(), ..wm.rules.Rule.opening(.Tiled) }
+}
+
+priv fn workspace_for(config: Config, exe: str, name: str) -> Option<wm.setups.Spot> {
+    let joining = config.resolve_rule(exe, "C", "t", learned(.Some(name.clone())), .Tiled, 500)
+    if joining is .Some(joining) { joining.workspace.clone() } else { .None }
+}
+
+test "documented defaults match omitted settings and every binding" {
+    let example = parse(DEFAULT_CONFIG)?
+    let empty = parse("")?
+    assert example.bindings == empty.bindings
+    assert example.agent_allow == empty.agent_allow
+    assert example.options == empty.options
+    assert example.style == empty.style
+    assert example.gestures == empty.gestures
+    assert example.animations == empty.animations
+    assert example.layout == empty.layout
+    assert example.behavior == empty.behavior
+    assert example.overview == empty.overview
+    assert read_document(wm.decode.document(DEFAULT_CONFIG)?)?.hotkeys.len() == wm.bindings.DEFAULTS.len
+}
+
+test "the built-in config is wm.default.toml" {
+    provide { std.sys.SystemFs } {
+        let file = if std.sys.Fs.exists("../wm.default.toml")? { "../wm.default.toml" } else { "wm.default.toml" }
+        assert std.sys.Fs.read_text(file)?.replace("\r\n", "\n") == DEFAULT_CONFIG
+    }
+}
+
+test "invalid settings are rejected before application" {
+    for (text, message) in [
+        ("[layuot]", "layuot: unknown setting"),
+        ("[layout]\ngap=-1", "layout.gap must be between 0 and 10000"),
+        ("[layout]\ngap='8'", "layout.gap must be a whole number"),
+        ("[behavior]\nwrap_foucs=true", "behavior.wrap_foucs: unknown setting"),
+        ("[layout]\nwidth_presets=[]", "layout.width_presets must contain 1 to 32 fractions"),
+        ("[layout]\nwidth_presets=['2/3','1/2']", "layout.width_presets must be strictly increasing"),
+        ("[layout]\ndefault_width='1/0'", "layout.default_width: `1/0` must be a fraction >0..1, e.g. \"1/2\" (denominator 1..10000)"),
+        ("[overview]\nhighlight='white'", "overview.highlight must be a #RRGGBB color"),
+        ("[animations]\neasing='linear'", "animations.easing: unknown setting"),
+        ("[animations.horizontal]\nduration_ms=-1", "animations.horizontal.duration_ms must be a whole number from 0"),
+        ("[animations.workspaces]\nduration_ms=2001", "animations.workspaces.duration_ms must be 0 to 2000"),
+        ("[animations.overview]\nenabeld=true", "animations.overview.enabeld: unknown setting"),
+        ("[hotkeys]\nquit=''", "hotkeys.quit must remain bound"),
+        ("[hotkeys]\nfocas_left='Alt+H'", "unknown hotkeys action `focas_left`"),
+        ("[hotkeys]\nfocus_left=1", "hotkeys.focus_left must be text or a list of texts"),
+        ("[hotkeys]\nfocus_left=['Alt+H', 'Alt+Nope']", "hotkeys.focus_left: unknown key in `Alt+Nope`"),
+        ("[[window_rules]]\nmode='float'", "window_rules[0] needs nonempty match conditions"),
+        ("[[window_rules]]\nexe='a.exe'\nmode='typo'", "window_rules[0].mode must be tiled, float, sticky, top or ignore"),
+    ] {
+        assert refusal(text) == message
+    }
+    assert refusal("[layout]\ngap=").starts_with("line 2, column 5: ")
+    let doubled = parse("[hotkeys]\nfocus_left=['Alt+H', 'Alt+A']")?
+    assert doubled.bindings.len() == wm.bindings.DEFAULTS.len + 1
+    let config = parse("[layout]\nreserved_top=900")?
+    let fits = try {
+        let _ = config.viewport(wm.layout.Rect { x: 0, y: 0, width: 1000, height: 600 })?
+        true
+    } catch { wm.Invalid { .. } => false }
+    assert !fits
+}
+
+test "agent allow list defaults and validation" {
+    let allowed = parse("")?.agent_allow
+    assert allowed.len() == wm.bindings.DEFAULTS.len - 2
+    assert !allowed.contains(.Close) && !allowed.contains(.Quit)
+    assert refusal("[agent]\nallow=['unknown']") == "unknown agent.allow action `unknown`"
+    assert refusal("[agent]\nallow=['close', 'close']") == "duplicate agent.allow action `close`"
+    assert parse("[agent]\nallow=['close']")?.agent_allow == [wm.bindings.Action.Close]
+}
+
+test "animation switches and zero duration disable only the selected effect" {
+    let settings = parse("[animations.horizontal]\nenabled=false\n[animations.workspaces]\nduration_ms=0")?.animations
+    // Kept when only switched off.
+    assert settings.horizontal.duration_ms == 300
+    assert settings.rate(settings.horizontal).is_none()
+    assert settings.rate(settings.workspaces).is_none()
+    assert settings.rate(settings.overview).is_some()
+    let disabled = parse("[animations]\nenabled=false")?.animations
+    assert disabled.rate(disabled.overview).is_none()
+}
+
+test "explicit rule fields override learning and ignore is specific" {
+    let config = parse("[[window_rules]]\nexe='a.EXE'\nclass='A'\nmode='float'\n[[window_rules]]\nexe='a.exe'\nmode='ignore'")?
+    let known = wm.rules.Rule { mode: .OnTop, width: .Some(wm.layout.Width { pixels: 640, full: false }), workspace: .None }
+    let matched = wm.rules.Rule { mode: .Floating, ..known.clone() }
+    assert config.resolve_rule("A.exe", "A", "title", known.clone(), .Tiled, 500) == .Some(Joining { rule: matched, workspace: .None, focus: true })
+    assert config.resolve_rule("a.exe", "B", "title", known.clone(), .Tiled, 500).is_none()
+    assert config.resolve_rule("b.exe", "A", "title", known.clone(), .Tiled, 500) == .Some(Joining { rule: known.clone(), workspace: .None, focus: true })
+    let off = parse("[behavior]\nremember_modes=false\nremember_widths=false")?
+    // Falls back to the window's default mode.
+    assert off.resolve_rule("b.exe", "A", "title", known, .Floating, 500) == .Some(Joining { rule: wm.rules.Rule.opening(.Floating), workspace: .None, focus: true })
+}
+
+test "learned workspaces give way to rules and need their name" {
+    let config = parse("workspaces=['web','chat']\n[[window_rules]]\nexe='discord.exe'\nworkspace='chat'")?
+    assert workspace_for(config, "firefox.exe", "web") == .Some(.Name("web"))
+    assert workspace_for(config, "Discord.exe", "web") == .Some(.Name("chat"))
+    assert workspace_for(config, "firefox.exe", "gone").is_none()
+    let off = parse("workspaces=['web']\n[behavior]\nremember_workspaces=false")?
+    assert workspace_for(off, "firefox.exe", "web").is_none()
+}
+
+test "rules place windows on named workspaces" {
+    let config = parse("workspaces=['web','chat']\n[[window_rules]]\nexe='discord.exe'\nworkspace='chat'\nfocus=false")?
+    let joining = config.resolve_rule("Discord.exe", "C", "t", learned(.None), .Tiled, 500)
+    assert joining == .Some(Joining { rule: learned(.None), workspace: .Some(.Name("chat")), focus: false })
+    for (text, message) in [
+        ("workspaces=['web','web']", "workspaces: `web` must be nonempty and unique"),
+        ("[[window_rules]]\nexe='a.exe'\nworkspace='nowhere'", "window_rules[0]: unknown workspace `nowhere`"),
+        ("[[window_rules]]\nexe='a.exe'\nworkspace=0", "window_rules[0]: workspaces are numbered from 1"),
+        ("[[window_rules]]\nexe='a.exe'\nmode='ignore'\nworkspace=2", "window_rules[0]: ignore cannot specify a width, workspace, or focus"),
+    ] {
+        assert refusal(text) == message
+    }
+}
+
+test "setups bind keys and take saved apps only without their own" {
+    let text = "workspaces=['web']\n[behavior]\nstartup_setup='saved'\n[setups.saved]\nkey='Ctrl+Alt+1'\nsave_key=['Ctrl+Alt+Shift+1']\n[setups.written]\nkey='Ctrl+Alt+2'\napps=[{run='C:/x/firefox.exe', workspace='web'}]"
+    let saved = "[[saved]]\nexe='a.exe'\nworkspace='gone'\n[[written]]\nexe='ignored.exe'"
+    let config = Config.parse_with(text, saved)?
+    assert config.setups.len() == 2
+    assert config.setups[0].saved && !config.setups[1].saved
+    // Saved names are checked on load.
+    assert config.setups[0].apps[0].exe == "a.exe"
+    assert config.setups[1].apps[0].exe == "firefox.exe"
+    assert config.startup_setup == .Some(0)
+    let actions = [binding.action for binding in config.bindings]
+    for action in [wm.bindings.Action.LoadSetup(0), wm.bindings.Action.SaveSetup(0), wm.bindings.Action.LoadSetup(1)] {
+        assert actions.contains(action)
+    }
+    for (text, message) in [
+        ("[setups.a]\nsave_key='Ctrl+Alt+1'\napps=[]", "setups.a: save_key needs the apps to live in setups.toml; remove apps"),
+        ("[setups.a]\nkey='Alt+H'", "setups.a.key conflicts with hotkeys.focus_left (Alt+H)"),
+        ("[setups.a]\napps=[{workspace='web'}]", "setups.a.apps[0]: needs an exe or a run"),
+        ("[behavior]\nstartup_setup='missing'", "behavior.startup_setup: unknown setup `missing`"),
+    ] {
+        assert refusal(text) == message
+    }
+}
+
+test "the config is created once and read with the setups beside it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = "${temp.path().replace("/", "\\")}\\new\\config.toml"
+        assert init(path)?
+        assert read_all(path)? == Texts { config: DEFAULT_CONFIG, setups: "" }
+        std.sys.write_text(path, "[layout]\ngap=12")?
+        std.sys.write_text(wm.setups.path(path), "[[a]]\nexe='a.exe'")?
+        assert !init(path)?
+        assert read_all(path)? == Texts { config: "[layout]\ngap=12", setups: "[[a]]\nexe='a.exe'" }
+    }
+}

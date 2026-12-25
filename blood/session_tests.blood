@@ -1,0 +1,48 @@
+namespace wm.session
+
+test "sessions survive being saved and read back" {
+    let text = "# active\t2\ntiled\t0\t1180\tfirefox.exe\tMozillaWindowClass\t1264\ntiled\t2\t65602\twezterm-gui.exe\torg.wezfurlong.wezterm\t960\tfull\nfloat\t2\t4242\tscrcpy.exe\tSDL_app\ntop\t0\t77\tmpv.exe\tmpv\nscratch\t0\t9999\tWindowsTerminal.exe\tCASCADIA_HOSTING_WINDOW_CLASS\n"
+    let saved = parse(text)
+    assert saved.active == .Some(2)
+    assert saved.entries.len() == 5
+    assert render(2, saved.entries) == text
+    let window = wm.window.Window { handle: 65602 }
+    assert saved.entries[1].matches(window, "wezterm-gui.exe", "org.wezfurlong.wezterm")
+    assert !saved.entries[1].matches(window, "notepad.exe", "Notepad")
+    assert saved.entries[4].scratchpad
+    assert saved.entries[4].mode == .Floating
+}
+
+test "saving replaces the existing session cleanly" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = "${temp.path().replace("/", "\\")}\\wm\\session.txt"
+        save(file, render(0, [Entry {
+            window: wm.window.Window { handle: 101 },
+            mode: .Tiled,
+            scratchpad: false,
+            workspace: 0,
+            exe: "a.exe",
+            class: "A",
+            width: .Some(wm.layout.Width { pixels: 800, full: false }),
+        }]))
+        assert load_from(file).active == .Some(0)
+        save(file, render(1, [Entry {
+            window: wm.window.Window { handle: 202 },
+            mode: .Floating,
+            scratchpad: true,
+            workspace: 0,
+            exe: "b.exe",
+            class: "B",
+            width: .None,
+        }]))
+        let loaded = load_from(file)
+        assert loaded.active == .Some(1)
+        assert loaded.entries.len() == 1
+        assert loaded.entries[0].scratchpad
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        // Nothing but the session is left behind.
+        assert [entry.name.clone() for entry in std.sys.Fs.list("${temp.path()}/wm")?] == ["session.txt"]
+    }
+}
