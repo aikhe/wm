@@ -1,0 +1,193 @@
+/// Reads the fingers on a precision touchpad. It only registers with Windows when gestures are
+/// enabled, and then nothing arrives unless fingers are touching the pad.
+namespace wm.touchpad
+
+priv const DIGITIZER: u16 = 0x0d
+priv const TOUCHPAD: u16 = 0x05
+priv const TIP_SWITCH: u16 = 0x42
+priv const CONTACT_ID: u16 = 0x51
+priv const CONTACT_COUNT: u16 = 0x54
+priv const GENERIC: u16 = 0x01
+priv const X: u16 = 0x30
+priv const Y: u16 = 0x31
+
+/// What HID calls return when they succeed.
+priv const HID_SUCCESS: i32 = 0x0011_0000
+
+/// `sizeof(RAWINPUTHEADER)`. The report's size and count follow it, then the report.
+priv const HEADER_BYTES: u32 = 24
+
+/// `sizeof(HIDP_VALUE_CAPS)`.
+priv const VALUE_CAPS_BYTES: u64 = 72
+
+/// How one touchpad lays out its reports.
+priv struct Device {
+    handle: u64
+    preparsed: Vec<u8>
+    count_collection: u16
+    contact_collections: Vec<u16>
+    x: Span
+    y: Span
+}
+
+@derive(Copy)
+priv struct Span {
+    low: i32
+    high: i32
+}
+
+pub struct Touchpad {
+    priv window: wm.window.Window
+    priv registered: bool
+    priv devices: Vec<Device>
+    priv tracker: wm.swipe.Tracker
+}
+
+pub fn Touchpad.new(config: wm.config.Gestures) -> Touchpad needs { wm.Win } fails { wm.Invalid } {
+    wm.win.register("wm.gestures", wm.win.Class { procedure: wm.Win.inert().raw() })?
+    let window = wm.win.create("wm.gestures", "wm gestures", 0, wm.layout.Rect {}, wm.win.HWND_MESSAGE)?
+    let touchpad = Touchpad { window, registered: false, devices: [], tracker: wm.swipe.Tracker.new(config) }
+    touchpad.set_registered(config.enabled)
+    touchpad
+}
+
+pub fn Touchpad.configure(mut t: Touchpad, config: wm.config.Gestures) needs { wm.Win } {
+    t.tracker = wm.swipe.Tracker.new(config)
+    t.set_registered(config.enabled)
+}
+
+pub fn Touchpad.owns(t: Touchpad, message: wm.win.Message) -> bool {
+    message.hwnd == t.window.handle && message.message == wm.win.WM_INPUT
+}
+
+pub fn Touchpad.cancel(mut t: Touchpad) { t.tracker.reset() }
+
+/// Reads the message's report and moves the swipe on.
+pub fn Touchpad.handle(mut t: Touchpad, message: wm.win.Message, viewport: wm.layout.Rect) -> Option<wm.swipe.Event> needs { wm.Win, std.sys.Clock } {
+    if !t.registered || !t.owns(message) { return .None }
+    let .Some(touch) = t.read(message.lparam) else { return .None }
+    t.tracker.push(touch, viewport)
+}
+
+pub fn Touchpad.close(mut t: Touchpad) needs { wm.Win } {
+    t.set_registered(false)
+    let _ = wm.Win.destroy_window(t.window.handle)
+}
+
+priv fn Touchpad.set_registered(mut t: Touchpad, enable: bool) needs { wm.Win } {
+    if t.registered == enable { return }
+    let in_background: u32 = 0x100
+    let remove: u32 = 1
+    let device = wm.win.RawDevice {
+        page: DIGITIZER,
+        usage: TOUCHPAD,
+        flags: if enable { in_background } else { remove },
+        hwnd: if enable { t.window.handle } else { 0 },
+    }
+    if wm.Win.register_raw_input(device, 1, 16) != 0 { t.registered = enable }
+}
+
+priv fn Touchpad.read(mut t: Touchpad, input: i64) -> Option<wm.swipe.Touch> needs { wm.Win, std.sys.Clock } {
+    let whole_input: u32 = 0x1000_0003
+    let from_hid: u32 = 2
+    let failed: u32 = 0xffff_ffff
+    // Far more than a touchpad reports at once.
+    let size: u32 = 4096
+    let buffer: Vec<u8> = Vec.filled(size.to_u64(), 0)
+    let copied = wm.Win.raw_input(input, whole_input, mut buffer, mut size, HEADER_BYTES)
+    if copied == failed || copied < HEADER_BYTES + 8 || u32_at(buffer, 0) != from_hid { return .None }
+    let handle = u32_at(buffer, 8).to_u64() | u32_at(buffer, 12).to_u64() << 32
+    let start = HEADER_BYTES.to_u64() + 8
+    let length = u32_at(buffer, 24).to_u64()
+    if length == 0 || u32_at(buffer, 28) == 0 || start + length > copied.to_u64() { return .None }
+
+    let known = t.devices.find_index({ device => device.handle == handle })
+    if known.is_none() {
+        match move describe(handle) {
+            .Some(device) => t.devices.push(move device)
+            .None => return .None
+        }
+    }
+    let index = known ?? t.devices.len() - 1
+    .Some(t.devices[index].touch(buffer[start..start + length], std.sys.Clock.now() / 1_000_000))
+}
+
+/// How the touchpad lays out its reports, or `None` if it doesn't say where fingers are.
+priv fn describe(handle: u64) -> Option<Device> needs { wm.Win } {
+    let preparsed_data: u32 = 0x2000_0005
+    let failed: u32 = 0xffff_ffff
+    // Far more than Windows needs to describe one.
+    let size: u32 = 65536
+    let preparsed: Vec<u8> = Vec.filled(size.to_u64(), 0)
+    let copied = wm.Win.raw_device_info(handle, preparsed_data, mut preparsed, mut size)
+    if copied == failed || copied == 0 { return .None }
+    preparsed.truncate(copied.to_u64())
+    // `HIDP_CAPS`, which has the number of input values in its 25th field.
+    let caps: Vec<u16> = Vec.filled(32, 0)
+    if wm.Win.hid_caps(preparsed, mut caps) != HID_SUCCESS { return .None }
+    let count = caps[24]
+    if count == 0 { return .None }
+    let values: Vec<u8> = Vec.filled(count.to_u64() * VALUE_CAPS_BYTES, 0)
+    if wm.Win.hid_value_caps(0, mut values, mut count, preparsed) != HID_SUCCESS { return .None }
+
+    let device = Device {
+        handle,
+        preparsed,
+        count_collection: 0,
+        contact_collections: [],
+        x: Span { low: 0, high: 1000 },
+        y: Span { low: 0, high: 1000 },
+    }
+    for i in 0..count.to_u64() {
+        let at = i * VALUE_CAPS_BYTES
+        let (page, usage, collection) = (u16_at(values, at), u16_at(values, at + 56), u16_at(values, at + 6))
+        let span = Span { low: i32_at(values, at + 40), high: i32_at(values, at + 44) }
+        if page == DIGITIZER && usage == CONTACT_COUNT { device.count_collection = collection }
+        if page == DIGITIZER && usage == CONTACT_ID && !device.contact_collections.contains(collection) {
+            device.contact_collections.push(collection)
+        }
+        if page == GENERIC && usage == X { device.x = span }
+        if page == GENERIC && usage == Y { device.y = span }
+    }
+    if device.contact_collections.is_empty() { .None } else { .Some(device) }
+}
+
+priv fn Device.touch(d: Device, report: [u8], ms: u64) -> wm.swipe.Touch needs { wm.Win } {
+    let fingers: Vec<wm.win.Point> = []
+    for collection in d.contact_collections {
+        if !d.is_down(collection, report) || d.value(DIGITIZER, collection, CONTACT_ID, report).is_none() { continue }
+        if d.value(GENERIC, collection, X, report) is .Some(x) && d.value(GENERIC, collection, Y, report) is .Some(y) {
+            fingers.push(wm.win.Point { x: x.to_i32() - d.x.low, y: y.to_i32() - d.y.low })
+        }
+    }
+    let count = d.value(DIGITIZER, d.count_collection, CONTACT_COUNT, report) ?? 0
+    if count > 0 && fingers.len() > count.to_u64() { fingers.truncate(count.to_u64()) }
+    wm.swipe.Touch {
+        ms,
+        fingers,
+        width: std.num.max(d.x.high - d.x.low, 1),
+        height: std.num.max(d.y.high - d.y.low, 1),
+    }
+}
+
+/// Whether the finger the collection is about is on the pad.
+priv fn Device.is_down(d: Device, collection: u16, report: [u8]) -> bool needs { wm.Win } {
+    let usages: Vec<u16> = Vec.filled(8, 0)
+    let count: u32 = 8
+    let result = wm.Win.hid_usages(0, DIGITIZER, collection, mut usages, mut count, d.preparsed, report, report.len.to_u32())
+    if result != HID_SUCCESS { return false }
+    for i in 0..std.num.min(count, 8).to_u64() { if usages[i] == TIP_SWITCH { return true } }
+    false
+}
+
+priv fn Device.value(d: Device, page: u16, collection: u16, usage: u16, report: [u8]) -> Option<u32> needs { wm.Win } {
+    let value: u32 = 0
+    let result = wm.Win.hid_value(0, page, collection, usage, mut value, d.preparsed, report, report.len.to_u32())
+    if result == HID_SUCCESS { .Some(value) } else { .None }
+}
+
+priv fn u16_at(bytes: [u8], at: u64) -> u16 { bytes[at].to_u16() | bytes[at + 1].to_u16() << 8 }
+
+priv fn u32_at(bytes: [u8], at: u64) -> u32 { u16_at(bytes, at).to_u32() | u16_at(bytes, at + 2).to_u32() << 16 }
+
+priv fn i32_at(bytes: [u8], at: u64) -> i32 { u32_at(bytes, at).cast_signed() }

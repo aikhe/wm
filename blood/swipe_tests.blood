@@ -1,0 +1,39 @@
+namespace wm.swipe
+
+priv const VIEWPORT: wm.layout.Rect = wm.layout.Rect { x: 0, y: 0, width: 1000, height: 800 }
+
+priv fn touch(ms: u64, x: i32, y: i32, fingers: i32) -> Touch {
+    Touch { ms, fingers: [wm.win.Point { x: x + i * 50, y } for i in 0..fingers], width: 1000, height: 1000 }
+}
+
+test "a three-finger horizontal swipe tracks and commits with natural direction" {
+    let tracker = Tracker.new(wm.config.Gestures { enabled: true })
+    assert tracker.push(touch(0, 500, 500, 3), VIEWPORT) == .None
+    // Tiny motion does nothing.
+    assert tracker.push(touch(10, 510, 500, 3), VIEWPORT) == .None
+    assert tracker.push(touch(20, 450, 500, 3), VIEWPORT) == .Some(.Start(.Horizontal))
+    assert tracker.push(touch(40, 300, 500, 3), VIEWPORT) == .Some(.Update { axis: .Horizontal, offset: -200 })
+    // Swiping left brings the column on the right.
+    assert tracker.push(touch(60, 300, 500, 0), VIEWPORT) == .Some(.Commit(.Right))
+}
+
+test "a short slow swipe cancels and a vertical flick commits" {
+    let tracker = Tracker.new(wm.config.Gestures { enabled: true })
+    let _ = tracker.push(touch(0, 500, 500, 3), VIEWPORT)
+    assert tracker.push(touch(20, 540, 500, 3), VIEWPORT) == .Some(.Start(.Horizontal))
+    let _ = tracker.push(touch(200, 560, 500, 3), VIEWPORT)
+    assert tracker.push(touch(220, 560, 500, 0), VIEWPORT) == .Some(.Cancel)
+
+    let _ = tracker.push(touch(300, 500, 500, 3), VIEWPORT)
+    assert tracker.push(touch(310, 500, 460, 3), VIEWPORT) == .Some(.Start(.Vertical))
+    let _ = tracker.push(touch(325, 500, 420, 3), VIEWPORT)
+    assert tracker.push(touch(330, 500, 420, 0), VIEWPORT) == .Some(.Commit(.Down))
+}
+
+test "non-natural mode reverses the direction" {
+    let tracker = Tracker.new(wm.config.Gestures { enabled: true, natural: false })
+    let _ = tracker.push(touch(0, 500, 500, 3), VIEWPORT)
+    let _ = tracker.push(touch(10, 450, 500, 3), VIEWPORT)
+    let _ = tracker.push(touch(30, 300, 500, 3), VIEWPORT)
+    assert tracker.push(touch(40, 300, 500, 0), VIEWPORT) == .Some(.Commit(.Left))
+}
