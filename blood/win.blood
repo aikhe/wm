@@ -1,0 +1,376 @@
+/// The parts of Win32 that wm calls. Handles and pointers are plain numbers, and a call that can fail
+/// says so the way Windows does.
+namespace wm
+
+pub shareable extern service Win {
+    // Windows and their properties.
+    fn enum_windows(each: std.ffi.CFn<fn(u64, mut wm.win.Found) -> i32>, mut found: wm.win.Found) -> i32 = "EnumWindows"
+    fn foreground() -> u64 = "GetForegroundWindow"
+    fn shell_window() -> u64 = "GetShellWindow"
+    fn find_window(@ptr class: [u16], title: u64) -> u64 = "FindWindowW"
+    fn is_visible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn is_minimized(hwnd: u64) -> i32 = "IsIconic"
+    fn is_maximized(hwnd: u64) -> i32 = "IsZoomed"
+    fn related(hwnd: u64, which: u32) -> u64 = "GetWindow"
+    fn style(hwnd: u64, index: i32) -> u32 = "GetWindowLongW"
+    fn title(hwnd: u64, @ptr mut into: [u16], room: i32) -> i32 = "GetWindowTextW"
+    fn class(hwnd: u64, @ptr mut into: [u16], room: i32) -> i32 = "GetClassNameW"
+    fn outer_bounds(hwnd: u64, mut bounds: wm.win.Bounds) -> i32 = "GetWindowRect"
+    fn owner_of(hwnd: u64, mut process: u32) -> u32 = "GetWindowThreadProcessId"
+    fn placement(hwnd: u64, mut into: wm.window.Snapshot) -> i32 = "GetWindowPlacement"
+    fn set_placement(hwnd: u64, from: wm.window.Snapshot) -> i32 = "SetWindowPlacement"
+    fn set_position(hwnd: u64, after: u64, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn show_later(hwnd: u64, how: i32) -> i32 = "ShowWindowAsync"
+    fn set_foreground(hwnd: u64) -> i32 = "SetForegroundWindow"
+    fn send_input(count: u32, input: wm.win.Input, size: i32) -> u32 = "SendInput"
+    fn mark(hwnd: u64, @ptr name: [u16], value: u64) -> i32 = "SetPropW"
+    fn marked(hwnd: u64, @ptr name: [u16]) -> u64 = "GetPropW"
+    fn unmark(hwnd: u64, @ptr name: [u16]) -> u64 = "RemovePropW"
+
+    // Windows of our own.
+    fn register_class(class: wm.win.Class) -> u16 = "RegisterClassW"
+    fn create_window(
+        ex: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, width: i32, height: i32,
+        parent: u64, menu: u64, module: u64, param: u64,
+    ) -> u64 = "CreateWindowExW"
+    fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow"
+    fn default_proc(hwnd: u64, message: u32, wparam: u64, lparam: i64) -> i64 = "DefWindowProcW"
+    fn show(hwnd: u64, how: i32) -> i32 = "ShowWindow"
+    fn user_data(hwnd: u64, index: i32) -> i64 = "GetWindowLongPtrW"
+    fn set_user_data(hwnd: u64, index: i32, value: i64) -> i64 = "SetWindowLongPtrW"
+    fn load_cursor(module: u64, name: u64) -> u64 = "LoadCursorW"
+    fn set_alpha(hwnd: u64, key: u32, alpha: u8, flags: u32) -> i32 = "SetLayeredWindowAttributes"
+    fn update_layered(
+        hwnd: u64, screen: u64, position: u64, size: wm.win.Point, source: u64, origin: wm.win.Point,
+        key: u32, blend: wm.win.Blend, flags: u32,
+    ) -> i32 = "UpdateLayeredWindow"
+    fn module(name: u64) -> u64 = "GetModuleHandleW"
+    fn copy_text(@ptr text: [u16]) -> u64 = "StrDupW"
+    fn free_text(text: u64) -> u64 = "LocalFree"
+
+    // Messages, hotkeys and events.
+    fn get_message(mut message: wm.win.Message, hwnd: u64, first: u32, last: u32) -> i32 = "GetMessageW"
+    fn peek_message(mut message: wm.win.Message, hwnd: u64, first: u32, last: u32, remove: u32) -> i32 = "PeekMessageW"
+    fn dispatch_message(message: wm.win.Message) -> i64 = "DispatchMessageW"
+    fn post_message(hwnd: u64, message: u32, wparam: u64, lparam: i64) -> i32 = "PostMessageW"
+    fn post_thread_message(thread: u32, message: u32, wparam: u64, lparam: i64) -> i32 = "PostThreadMessageW"
+    fn register_message(@ptr name: [u16]) -> u32 = "RegisterWindowMessageW"
+    fn register_hotkey(hwnd: u64, id: i32, modifiers: u32, key: u32) -> i32 = "RegisterHotKey"
+    fn unregister_hotkey(hwnd: u64, id: i32) -> i32 = "UnregisterHotKey"
+    fn key_state(key: i32) -> i16 = "GetKeyState"
+    fn hook(
+        first: u32, last: u32, module: u64,
+        each: std.ffi.CFn<fn(u64, u32, u64, i32, i32, u32, u32) -> ()>, process: u32, thread: u32, flags: u32,
+    ) -> u64 = "SetWinEventHook"
+    fn unhook(hook: u64) -> i32 = "UnhookWinEvent"
+
+    // The screen.
+    fn metric(which: i32) -> i32 = "GetSystemMetrics"
+    fn system_parameter(which: u32, param: u32, mut value: wm.win.Bounds, flags: u32) -> i32 = "SystemParametersInfoW"
+    fn dpi_awareness() -> i64 = "GetThreadDpiAwarenessContext"
+    fn same_awareness(one: i64, other: i64) -> i32 = "AreDpiAwarenessContextsEqual"
+
+    // Drawing.
+    fn begin_paint(hwnd: u64, mut paint: wm.win.Paint) -> u64 = "BeginPaint"
+    fn end_paint(hwnd: u64, paint: wm.win.Paint) -> i32 = "EndPaint"
+    fn invalidate(hwnd: u64, area: u64, erase: i32) -> i32 = "InvalidateRect"
+    fn update_window(hwnd: u64) -> i32 = "UpdateWindow"
+    fn fill(dc: u64, area: wm.win.Bounds, brush: u64) -> i32 = "FillRect"
+    fn stock_object(which: i32) -> u64 = "GetStockObject"
+    fn select(dc: u64, object: u64) -> u64 = "SelectObject"
+    fn set_brush_color(dc: u64, color: u32) -> u32 = "SetDCBrushColor"
+    fn set_text_color(dc: u64, color: u32) -> u32 = "SetTextColor"
+    fn set_back_mode(dc: u64, mode: i32) -> i32 = "SetBkMode"
+    fn draw_text(dc: u64, x: i32, y: i32, @ptr text: [u16], length: i32) -> i32 = "TextOutW"
+    fn create_dc(like: u64) -> u64 = "CreateCompatibleDC"
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC"
+    fn delete_object(object: u64) -> i32 = "DeleteObject"
+    fn create_bitmap(dc: u64, info: wm.win.Bitmap, usage: u32, mut pixels: u64, section: u64, offset: u32) -> u64 = "CreateDIBSection"
+
+    // The compositor.
+    fn dwm_get(hwnd: u64, attribute: u32, @ptr mut value: [i32], size: u32) -> i32 = "DwmGetWindowAttribute"
+    fn dwm_set(hwnd: u64, attribute: u32, @ptr value: [i32], size: u32) -> i32 = "DwmSetWindowAttribute"
+    fn dwm_flush() -> i32 = "DwmFlush"
+    fn dwm_timing(hwnd: u64, @ptr mut info: [u32]) -> i32 = "DwmGetCompositionTimingInfo"
+    fn register_thumbnail(on: u64, of: u64, mut handle: i64) -> i32 = "DwmRegisterThumbnail"
+    fn unregister_thumbnail(handle: i64) -> i32 = "DwmUnregisterThumbnail"
+    fn thumbnail_size(handle: i64, mut size: wm.win.Point) -> i32 = "DwmQueryThumbnailSourceSize"
+    fn update_thumbnail(handle: i64, properties: wm.win.Picture) -> i32 = "DwmUpdateThumbnailProperties"
+
+    // COM and the shell.
+    fn start_com(reserved: u64, kind: u32) -> i32 = "CoInitializeEx"
+    fn create_object(class: wm.win.Guid, outer: u64, context: u32, interface: wm.win.Guid, mut object: u64) -> i32 = "CoCreateInstance"
+    fn open_file(hwnd: u64, @ptr verb: [u16], @ptr file: [u16], @ptr args: [u16], folder: u64, show: i32) -> u64 = "ShellExecuteW"
+
+    // Processes, threads and waiting.
+    fn last_error() -> u32 = "GetLastError"
+    fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn process_id() -> u32 = "GetCurrentProcessId"
+    fn thread_id() -> u32 = "GetCurrentThreadId"
+    fn open_process(access: u32, inherit: i32, process: u32) -> u64 = "OpenProcess"
+    fn process_path(process: u64, flags: u32, @ptr mut into: [u16], mut length: u32) -> i32 = "QueryFullProcessImageNameW"
+    fn full_path(@ptr path: [u16], room: u32, @ptr mut into: [u16], name: Option<std.ffi.Ptr<u64>>) -> u32 = "GetFullPathNameW"
+    fn describe_error(flags: u32, source: u64, code: u32, language: u32, @ptr mut into: [u16], room: u32, args: u64) -> u32 = "FormatMessageW"
+    fn on_console(handler: Option<std.ffi.CFn<fn(u32) -> i32>>, add: i32) -> i32 = "SetConsoleCtrlHandler"
+    fn create_event(security: Option<std.ffi.Ptr<u64>>, manual: i32, set: i32, name: Option<std.ffi.Ptr<u64>>) -> u64 = "CreateEventW"
+    fn set_event(event: u64) -> i32 = "SetEvent"
+    fn wait_any(count: u32, @ptr handles: [u64], all: i32, ms: u32) -> u32 = "WaitForMultipleObjects"
+    fn watch_folder(@ptr folder: [u16], deep: i32, filter: u32) -> u64 = "FindFirstChangeNotificationW"
+    fn watch_again(watch: u64) -> i32 = "FindNextChangeNotification"
+    fn unwatch(watch: u64) -> i32 = "FindCloseChangeNotification"
+
+    // Shared memory.
+    fn create_mapping(file: u64, security: Option<std.ffi.Ptr<u64>>, protect: u32, high: u32, low: u32, @ptr name: [u16]) -> u64 = "CreateFileMappingW"
+    fn open_mapping(access: u32, inherit: i32, @ptr name: [u16]) -> u64 = "OpenFileMappingW"
+    fn map_view(mapping: u64, access: u32, high: u32, low: u32, bytes: u64) -> Option<std.ffi.Ptr<u64>> = "MapViewOfFile"
+    fn unmap_view(view: Option<std.ffi.Ptr<u64>>) -> i32 = "UnmapViewOfFile"
+
+    // Touchpads.
+    fn register_raw_input(device: wm.win.RawDevice, count: u32, size: u32) -> i32 = "RegisterRawInputDevices"
+    fn raw_input(input: i64, command: u32, @ptr mut into: [u8], mut size: u32, header: u32) -> u32 = "GetRawInputData"
+    fn raw_device_info(device: u64, command: u32, @ptr mut into: [u8], mut size: u32) -> u32 = "GetRawInputDeviceInfoW"
+    fn hid_caps(@ptr preparsed: [u8], @ptr mut caps: [u16]) -> i32 = "HidP_GetCaps"
+    fn hid_value_caps(report: i32, @ptr mut caps: [u8], mut count: u16, @ptr preparsed: [u8]) -> i32 = "HidP_GetValueCaps"
+    fn hid_value(report: i32, page: u16, collection: u16, usage: u16, mut value: u32, @ptr preparsed: [u8], @ptr data: [u8], length: u32) -> i32 = "HidP_GetUsageValue"
+    fn hid_usages(report: i32, page: u16, collection: u16, @ptr mut usages: [u16], mut count: u32, @ptr preparsed: [u8], @ptr data: [u8], length: u32) -> i32 = "HidP_GetUsages"
+
+    // Our own functions, as Windows calls them.
+    @c_symbol("wm_collect") fn collect() -> std.ffi.CFn<fn(u64, mut wm.win.Found) -> i32>
+    @c_symbol("wm_forward") fn forward() -> std.ffi.CFn<fn(u64, u32, u64, i32, i32, u32, u32) -> ()>
+    @c_symbol("wm_inert") fn inert() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+    @c_symbol("wm_swatch") fn swatch() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+    @c_symbol("wm_stop") fn stop() -> std.ffi.CFn<fn(u32) -> i32>
+}
+
+namespace wm.win
+
+/// The most visible top-level windows that are listed. Far more than a desktop can hold.
+pub const MOST_WINDOWS: u32 = 1024
+
+/// What `EnumWindows` has found so far.
+@repr(C) @derive(Copy)
+pub struct Found {
+    pub handles: [u64; 1024]
+    pub count: u32
+    pub pad: u32
+}
+
+/// Windows' `RECT`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Bounds {
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+}
+
+pub fn Bounds.of(rect: wm.layout.Rect) -> Bounds {
+    Bounds { left: rect.x, top: rect.y, right: rect.x + rect.width, bottom: rect.y + rect.height }
+}
+
+pub fn Bounds.rect(b: Bounds) -> wm.layout.Rect {
+    wm.layout.Rect { x: b.left, y: b.top, width: b.right - b.left, height: b.bottom - b.top }
+}
+
+/// Windows' `POINT` and `SIZE`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: i32 = 0
+    pub y: i32 = 0
+}
+
+/// Windows' `MSG`.
+@repr(C) @derive(Copy)
+pub struct Message {
+    pub hwnd: u64 = 0
+    pub message: u32 = 0
+    pub pad: u32 = 0
+    pub wparam: u64 = 0
+    pub lparam: i64 = 0
+    pub time: u32 = 0
+    pub point: Point = Point {}
+    pub extra: u32 = 0
+}
+
+/// An `INPUT` that says nothing: a mouse event with everything zero.
+@repr(C) @derive(Copy)
+pub struct Input {
+    pub kind: u32 = 0
+    pub pad: u32 = 0
+    pub rest: [u64; 4] = [0, 0, 0, 0]
+}
+
+pub const INPUT_BYTES: i32 = 40
+
+/// Windows' `WNDCLASSW`.
+@repr(C) @derive(Copy)
+pub struct Class {
+    pub style: u32 = 0
+    pub pad: u32 = 0
+    pub procedure: u64 = 0
+    pub class_extra: i32 = 0
+    pub window_extra: i32 = 0
+    pub module: u64 = 0
+    pub icon: u64 = 0
+    pub cursor: u64 = 0
+    pub background: u64 = 0
+    pub menu: u64 = 0
+    pub name: u64 = 0
+}
+
+/// Windows' `PAINTSTRUCT`.
+@repr(C) @derive(Copy)
+pub struct Paint {
+    pub dc: u64 = 0
+    pub erase: i32 = 0
+    pub area: Bounds = Bounds {}
+    pub rest: [u32; 11] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// Windows' `BLENDFUNCTION`.
+@repr(C) @derive(Copy)
+pub struct Blend {
+    pub op: u8 = 0
+    pub flags: u8 = 0
+    pub alpha: u8 = 255
+    /// Takes each pixel's own alpha.
+    pub format: u8 = 1
+}
+
+/// Windows' `BITMAPINFO`.
+@repr(C) @derive(Copy)
+pub struct Bitmap {
+    pub size: u32 = 40
+    pub width: i32
+    pub height: i32
+    pub planes: u16 = 1
+    pub bits: u16 = 32
+    pub rest: [u32; 7] = [0, 0, 0, 0, 0, 0, 0]
+}
+
+/// Windows' `DWM_THUMBNAIL_PROPERTIES`, which is packed: `visible` starts at its byte 37, one into
+/// this field, so 256 means yes.
+@repr(C) @derive(Copy)
+pub struct Picture {
+    pub flags: u32
+    pub destination: Bounds
+    pub source: Bounds = Bounds {}
+    pub visible: u32
+    pub client_only: u32 = 0
+    pub pad: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Guid {
+    pub a: u32
+    pub b: u16
+    pub c: u16
+    /// The last eight bytes, the first of them lowest.
+    pub d: u64
+}
+
+/// Windows' `RAWINPUTDEVICE`.
+@repr(C) @derive(Copy)
+pub struct RawDevice {
+    pub page: u16
+    pub usage: u16
+    pub flags: u32
+    pub hwnd: u64
+}
+
+pub const WM_PAINT: u32 = 0x0f
+pub const WM_CLOSE: u32 = 0x10
+pub const WM_QUIT: u32 = 0x12
+pub const WM_ERASEBKGND: u32 = 0x14
+pub const WM_INPUT: u32 = 0xff
+pub const WM_KEYDOWN: u32 = 0x100
+pub const WM_LBUTTONDOWN: u32 = 0x201
+pub const WM_HOTKEY: u32 = 0x312
+pub const WM_APP: u32 = 0x8000
+
+pub const SW_HIDE: i32 = 0
+pub const SW_SHOWNORMAL: i32 = 1
+pub const SW_SHOWMAXIMIZED: i32 = 3
+pub const SW_SHOWNOACTIVATE: i32 = 4
+pub const SW_SHOW: i32 = 5
+pub const SW_SHOWMINNOACTIVE: i32 = 7
+
+pub const SWP_NOSIZE: u32 = 1
+pub const SWP_NOMOVE: u32 = 2
+pub const SWP_NOZORDER: u32 = 4
+pub const SWP_NOACTIVATE: u32 = 0x10
+pub const SWP_ASYNCWINDOWPOS: u32 = 0x4000
+
+pub const WS_POPUP: u32 = 0x8000_0000
+pub const WS_CHILD: u32 = 0x4000_0000
+pub const WS_CAPTION: u32 = 0x00c0_0000
+pub const WS_THICKFRAME: u32 = 0x0004_0000
+pub const WS_EX_DLGMODALFRAME: u32 = 1
+pub const WS_EX_TOPMOST: u32 = 8
+pub const WS_EX_TRANSPARENT: u32 = 0x20
+pub const WS_EX_TOOLWINDOW: u32 = 0x80
+pub const WS_EX_APPWINDOW: u32 = 0x4_0000
+pub const WS_EX_LAYERED: u32 = 0x8_0000
+pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000
+
+pub const HWND_TOPMOST: u64 = 0xffff_ffff_ffff_ffff
+pub const HWND_NOTOPMOST: u64 = 0xffff_ffff_ffff_fffe
+pub const HWND_BROADCAST: u64 = 0xffff
+pub const HWND_MESSAGE: u64 = 0xffff_ffff_ffff_fffd
+
+pub const GWL_STYLE: i32 = -16
+pub const GWL_EXSTYLE: i32 = -20
+pub const GWLP_USERDATA: i32 = -21
+
+pub const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3
+pub const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9
+pub const DWMWA_CLOAK: u32 = 13
+pub const DWMWA_CLOAKED: u32 = 14
+
+pub const DC_BRUSH: i32 = 18
+
+priv const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410
+
+/// `text` as Windows takes it.
+pub fn wide(text: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(text) }
+
+/// The text of the first `length` units, with anything malformed replaced.
+pub fn narrow(units: [u16], length: u64) -> str { std.utf16.utf16_to_utf8_lossy(units[..length]) }
+
+/// Windows' own words for an error code.
+pub fn reason(code: u32) -> str needs { wm.Win } {
+    let buffer: Vec<u16> = Vec.filled(512, 0)
+    let from_system: u32 = 0x1000
+    let ignore_inserts: u32 = 0x200
+    let length = wm.Win.describe_error(from_system | ignore_inserts, 0, code, 0, mut buffer, 512, 0)
+    let words = wm.text.trim(narrow(buffer, length.to_u64()))
+    if words.is_empty() { "error $code" } else { "$words (error $code)" }
+}
+
+/// Why the last call on this thread failed. Ask straight after it.
+pub fn last_reason() -> str needs { wm.Win } { reason(wm.Win.last_error()) }
+
+/// Registers a class of our own windows. Registering one again does nothing.
+pub fn register(name: str, class: Class) needs { wm.Win } fails { wm.Invalid } {
+    let text = wm.Win.copy_text(wide(name))
+    let made = wm.Win.register_class(Class { module: wm.Win.module(0), name: text, ..class })
+    let code = if made == 0 { wm.Win.last_error() } else { 0 }
+    let _ = wm.Win.free_text(text)
+    if made == 0 && code != ERROR_CLASS_ALREADY_EXISTS { fail wm.Invalid { message: "couldn't make a window class: ${reason(code)}" } }
+}
+
+/// Creates a window of our own, hidden.
+pub fn create(class: str, title: str, ex: u32, area: wm.layout.Rect, parent: u64) -> wm.window.Window needs { wm.Win } fails { wm.Invalid } {
+    let handle = wm.Win.create_window(
+        ex, wide(class), wide(title), WS_POPUP, area.x, area.y, area.width, area.height, parent, 0, wm.Win.module(0), 0,
+    )
+    if handle == 0 { fail wm.Invalid { message: "couldn't make a window: ${last_reason()}" } }
+    wm.window.Window { handle }
+}
+
+/// The window procedure of windows that leave everything to Windows. What wm acts on are queued
+/// messages, which its loop takes before they get here.
+@c_fn("wm_inert")
+pub fn inert(hwnd: u64, message: u32, wparam: u64, lparam: i64) -> i64 {
+    provide { wm.Win } { wm.Win.default_proc(hwnd, message, wparam, lparam) }
+}

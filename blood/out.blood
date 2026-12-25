@@ -1,0 +1,4 @@
+namespace wm.out
+
+/// Prints a line. Nobody may be reading, which is fine.
+pub fn line(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => {} } }

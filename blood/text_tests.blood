@@ -12,3 +12,9 @@ test "lines end at each newline" {
     assert lines("a\n") == ["a"]
     assert lines("").is_empty()
 }
+test "actions are logged without the names of their types" {
+    assert unqualified("${wm.bindings.Action.Focus(.Left)}") == "Focus(Left)"
+    assert unqualified("${wm.bindings.Action.Resize(-1)}") == "Resize(-1)"
+    assert unqualified("${wm.bindings.Action.TogglePause}") == "TogglePause"
+    assert unqualified("${wm.window.Skip.NoActivate}") == "NoActivate"
+}

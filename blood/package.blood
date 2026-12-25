@@ -1,8 +1,30 @@
-/// `wm`: the parts of the window manager that never touch Win32, ported from the Rust modules of the
-/// same names in `src/`: layout, motion, hotkey parsing, settings, setups, session and learned rules.
+/// `wm`: the window manager. The modules match the Rust ones of the same names in `src/`.
 Package {
     name: "wm"
     toolchain: "0.0.23"
-    caps: [.Env, .Fs, .Stdio]
+    caps: [.Env, .Fs, .Stdio, .Clock, .Scheduler]
     deps: [Dep { name: "toml", source: .Blood }]
+    ffi: Ffi {
+        symbols: [
+            "@indirect", "wm_*",
+            "EnumWindows", "GetForegroundWindow", "GetShellWindow", "FindWindowW", "IsWindowVisible", "IsIconic", "IsZoomed",
+            "GetWindow", "GetWindowLongW", "GetWindowTextW", "GetClassNameW", "GetWindowRect", "GetWindowThreadProcessId",
+            "GetWindowPlacement", "SetWindowPlacement", "SetWindowPos", "ShowWindowAsync", "SetForegroundWindow", "SendInput",
+            "SetPropW", "GetPropW", "RemovePropW", "RegisterClassW", "CreateWindowExW", "DestroyWindow", "DefWindowProcW",
+            "ShowWindow", "GetWindowLongPtrW", "SetWindowLongPtrW", "LoadCursorW", "SetLayeredWindowAttributes",
+            "UpdateLayeredWindow", "GetModuleHandleW", "StrDupW", "LocalFree", "GetMessageW", "PeekMessageW", "DispatchMessageW",
+            "PostMessageW", "PostThreadMessageW", "RegisterWindowMessageW", "RegisterHotKey", "UnregisterHotKey", "GetKeyState",
+            "SetWinEventHook", "UnhookWinEvent", "GetSystemMetrics", "SystemParametersInfoW", "GetThreadDpiAwarenessContext", "AreDpiAwarenessContextsEqual",
+            "BeginPaint", "EndPaint", "InvalidateRect", "UpdateWindow", "FillRect", "GetStockObject", "SelectObject",
+            "SetDCBrushColor", "SetTextColor", "SetBkMode", "TextOutW", "CreateCompatibleDC", "DeleteDC", "DeleteObject",
+            "CreateDIBSection", "DwmGetWindowAttribute", "DwmSetWindowAttribute", "DwmFlush", "DwmGetCompositionTimingInfo",
+            "DwmRegisterThumbnail", "DwmUnregisterThumbnail", "DwmQueryThumbnailSourceSize", "DwmUpdateThumbnailProperties",
+            "CoInitializeEx", "CoCreateInstance", "ShellExecuteW", "GetLastError", "CloseHandle", "GetCurrentProcessId", "GetCurrentThreadId", "SetConsoleCtrlHandler", "CreateEventW", "OpenProcess",
+            "QueryFullProcessImageNameW", "GetFullPathNameW", "FormatMessageW", "SetEvent", "WaitForMultipleObjects",
+            "FindFirstChangeNotificationW", "FindNextChangeNotification", "FindCloseChangeNotification", "CreateFileMappingW",
+            "OpenFileMappingW", "MapViewOfFile", "UnmapViewOfFile", "RegisterRawInputDevices", "GetRawInputData",
+            "GetRawInputDeviceInfoW", "HidP_GetCaps", "HidP_GetValueCaps", "HidP_GetUsageValue", "HidP_GetUsages",
+        ]
+        windows: Link { libs: ["user32", "gdi32", "ole32", "shell32", "shlwapi", "dwmapi", "hid"] }
+    }
 }

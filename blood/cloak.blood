@@ -1,0 +1,113 @@
+/// Hides windows the way virtual desktops do: the app keeps running and rendering, and the compositor
+/// just stops drawing it. Showing it again is instant because nothing has to repaint.
+///
+/// Windows only offers this for other apps' windows through an undocumented shell interface. The
+/// interface layouts here come from Ciantic's AltTabAccessor (MIT), by way of komorebi.
+namespace wm.cloak
+
+/// The methods called, by address. An object starts with the address of its table of methods.
+pub shareable extern service Shell {
+    @indirect fn query_service(method: u64, this: u64, service: wm.win.Guid, interface: wm.win.Guid, mut object: u64) -> i32;
+    @indirect fn view_of(method: u64, this: u64, hwnd: u64, mut view: u64) -> i32;
+    @indirect fn set_cloak(method: u64, this: u64, kind: u32, flags: i32) -> i32;
+    @indirect fn release(method: u64, this: u64) -> u32;
+}
+
+priv const IMMERSIVE_SHELL: wm.win.Guid = wm.win.Guid { a: 0xc2f03a33, b: 0x21f5, c: 0x47fa, d: 0x39f2a2626315bbb4 }
+priv const SERVICE_PROVIDER: wm.win.Guid = wm.win.Guid { a: 0x6d5140c1, b: 0x7436, c: 0x11ce, d: 0xfa096000aa003480 }
+priv const VIEW_COLLECTION: wm.win.Guid = wm.win.Guid { a: 0x1841c6d7, b: 0x4f9d, c: 0x42c0, d: 0xe5108f53478741af }
+
+// Where each method is in its interface's table.
+priv const RELEASE: u64 = 2
+priv const QUERY_SERVICE: u64 = 3
+priv const VIEW_FOR_WINDOW: u64 = 6
+priv const SET_CLOAK: u64 = 12
+
+/// A window property left on every window we cloak. It lives in Windows rather than in this process,
+/// so it survives a crash and the next run can tell which windows to bring back.
+priv const MARK: str = "wm.cloaked"
+
+/// A window property left on the focused window while it waits off stage beneath the screen during an
+/// animation, so startup can pull it back after a crash.
+priv const PARKED_MARK: str = "wm.parked"
+
+/// Cloaks and uncloaks other apps' windows through Explorer.
+pub struct Cloaker {
+    /// Explorer's collection of open windows, connected on first use. Zero without one.
+    priv views: u64
+}
+
+pub fn Cloaker.new() -> Cloaker needs { wm.Win } fails { wm.Invalid } {
+    let multithreaded: u32 = 0
+    let result = wm.Win.start_com(0, multithreaded)
+    if result < 0 { fail wm.Invalid { message: "couldn't start COM: ${wm.win.reason(result.to_u32())}" } }
+    Cloaker { views: 0 }
+}
+
+/// Cloaks or uncloaks the window. Returns `false` if Explorer refused the request, in which case the
+/// window stays as it was.
+pub fn Cloaker.set(mut c: Cloaker, window: wm.window.Window, cloaked: bool) -> bool needs { wm.Win, Shell, std.Unsafe } {
+    // Explorer may have restarted since we connected, so a failure gets one more try on a fresh
+    // connection.
+    if !c.try_set(window, cloaked) {
+        c.disconnect()
+        if !c.try_set(window, cloaked) { return false }
+    }
+    mark(window, MARK, cloaked)
+    true
+}
+
+/// Uncloaks every window we cloaked, in this run or an earlier one that didn't get to clean up.
+pub fn Cloaker.uncloak_all(mut c: Cloaker) needs { wm.Win, Shell, std.Unsafe } {
+    for window in wm.window.visible() { if is_cloaked(window) { let _ = c.set(window, false) } }
+}
+
+pub fn Cloaker.disconnect(mut c: Cloaker) needs { Shell, std.Unsafe } {
+    if c.views != 0 { let _ = Shell.release(method(c.views, RELEASE), c.views) }
+    c.views = 0
+}
+
+priv fn Cloaker.try_set(mut c: Cloaker, window: wm.window.Window, cloaked: bool) -> bool needs { wm.Win, Shell, std.Unsafe } {
+    if c.views == 0 { c.views = connect() }
+    if c.views == 0 { return false }
+    let view: u64 = 0
+    if Shell.view_of(method(c.views, VIEW_FOR_WINDOW), c.views, window.handle, mut view) < 0 || view == 0 { return false }
+    let result = Shell.set_cloak(method(view, SET_CLOAK), view, 1, if cloaked { 2 } else { 0 })
+    let _ = Shell.release(method(view, RELEASE), view)
+    result >= 0
+}
+
+/// Whether we cloaked this window, as opposed to Windows or another app.
+pub fn is_cloaked(window: wm.window.Window) -> bool needs { wm.Win } { wm.Win.marked(window.handle, wm.win.wide(MARK)) != 0 }
+
+/// Marks a window while it is parked off stage beneath the screen during an animation, so a crash can
+/// detect and pull it back on startup.
+pub fn mark_parked(window: wm.window.Window, parked: bool) needs { wm.Win } { mark(window, PARKED_MARK, parked) }
+
+/// Whether this window was left off stage by an interrupted animation.
+pub fn is_parked(window: wm.window.Window) -> bool needs { wm.Win } { wm.Win.marked(window.handle, wm.win.wide(PARKED_MARK)) != 0 }
+
+priv fn mark(window: wm.window.Window, name: str, on: bool) needs { wm.Win } {
+    if on {
+        let _ = wm.Win.mark(window.handle, wm.win.wide(name), 1)
+    } else {
+        let _ = wm.Win.unmark(window.handle, wm.win.wide(name))
+    }
+}
+
+/// Explorer's collection of open windows, or zero.
+priv fn connect() -> u64 needs { wm.Win, Shell, std.Unsafe } {
+    let anywhere: u32 = 23
+    let shell: u64 = 0
+    if wm.Win.create_object(IMMERSIVE_SHELL, 0, anywhere, SERVICE_PROVIDER, mut shell) < 0 || shell == 0 { return 0 }
+    let views: u64 = 0
+    let result = Shell.query_service(method(shell, QUERY_SERVICE), shell, VIEW_COLLECTION, VIEW_COLLECTION, mut views)
+    let _ = Shell.release(method(shell, RELEASE), shell)
+    if result < 0 { 0 } else { views }
+}
+
+/// The address of the object's method at `index` in its table.
+priv fn method(object: u64, index: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(object).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(index)
+}

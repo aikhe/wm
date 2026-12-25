@@ -36,7 +36,53 @@ pub fn index(text: str) -> Option<u64> {
     try { .Some(std.num.parse_u64(text)?) } catch { Malformed { .. } | std.Overflow { .. } => .None }
 }
 
+/// `text` followed by enough spaces to be `width` characters long.
+pub fn pad(text: str, width: u64) -> str { "$text${spaces(text, width)}" }
+
+/// `text` after enough spaces to be `width` characters long.
+pub fn pad_left(text: str, width: u64) -> str { "${spaces(text, width)}$text" }
+
+priv fn spaces(text: str, width: u64) -> str {
+    let spaces = ""
+    for _ in std.num.min(length(text), width)..width { spaces.push(" ") }
+    spaces
+}
+
+/// How many characters `text` has.
+pub fn length(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    count
+}
+
+/// The first `count` characters of `text`.
+pub fn first(text: str, count: u64) -> str {
+    let kept = ""
+    let taken: u64 = 0
+    for c: u32 in text.chars() {
+        if taken == count { break }
+        kept.push_scalar(c)
+        taken += 1
+    }
+    kept
+}
+
 /// How many bytes `c` takes in UTF-8.
+/// `Action.Focus { 0: Direction.Left }` as `Focus(Left)`: a value as Blood prints it, but the way it's written.
+pub fn unqualified(shown: str) -> str {
+    let kept: Vec<u8> = []
+    let word: u64 = 0
+    for byte in std.bytes.of_str(shown.replace(" { 0: ", "(").replace(" }", ")")) {
+        if byte == '.' {
+            kept.truncate(word)
+            continue
+        }
+        kept.push(byte)
+        if byte == '(' || byte == ' ' { word = kept.len() }
+    }
+    str.from_utf8(kept) ?? shown.clone()
+}
+
 priv fn width_of(c: u32) -> u64 {
     if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
 }
